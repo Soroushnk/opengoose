@@ -1,0 +1,19 @@
+[safe]
+	# Container-only: workspace bind-mounts routinely have "dubious
+	# ownership" from the host user's point of view.
+	directory = *
+[user]
+	name = opengoose
+	email = sandbox@localhost
+[credential]
+	# No credential helpers and no prompting: cloning private repos over
+	# HTTPS fails closed by design. Pushes are also hard-denied by policy.
+	helper =
+[core]
+	askPass = /bin/true
+[init]
+	defaultBranch = main
+[protocol "file"]
+	# Direct user commands may use local file:// (worktrees, submodules
+	# cloned from /work); submodule clones inherit the stricter default.
+	allow = user

@@ -1,0 +1,1002 @@
+#!/bin/sh
+# opengoose — run OpenCode in the hardened container sandbox.
+#
+# Installed by the Debian package as /usr/bin/opengoose with its
+# data tree at /usr/share/opengoose; also works directly from a
+# source checkout (data tree = repo root).
+#
+# Per-user state (secrets, workspace, rendered env) NEVER lives in the
+# shared data tree:
+#   deb install : ~/.local/state/opengoose/  (or $XDG_STATE_HOME)
+#   source tree : <repo>/.opengoose/
+# Override with OPS_STATE_DIR / OPS_WORKSPACE. The real API key lives in
+# $STATE/.env (mode 0600) and is only ever handed to the gateway service.
+set -eu
+
+PROG=opengoose
+OPS_VERSION=1.6.1
+WITH_GVISOR=0
+PROJ_SUFFIX=""
+REQUIRE_KEY=0
+USE_PTY=0
+OPS_KEEP_WORKSPACE_PERMS=0
+# Compose project base. The "ghcr1" lineage tag versions the state
+# volumes: session DBs do NOT migrate across opencode beta lineages
+# (cross-version opens crash with Drizzle CREATE TABLE errors), so a
+# lineage bump must rename the project to start from fresh volumes
+# instead of crashing on the old DB. Bump ghcrN on binary-lineage changes.
+PROJ_BASE="$PROG-ghcr1-$USER"
+
+usage() {
+  cat <<EOF
+Usage: $PROG [--gvisor] <command> [args...]
+       $PROG [opencode args...]     (bare: cwd mode, see goose)
+
+Bare \`$PROG\` mounts the CURRENT directory at its host path (that is goose
+mode); with args that are not a management subcommand they go straight
+to opencode (e.g. \`$PROG run "fix the tests"\`, \`$PROG --version\`).
+
+Management commands:
+  init        Create per-user state: .env (0600, fill in your API key), workspace
+  doctor      Check engine, compose, config, policy and key status
+  build       Resolve the newest OpenCode release and build the agent image
+  up          Start gateway + proxy in the background
+  goose [args]  Run OpenCode with the CURRENT directory mounted at its host path
+                (as your host uid inside the container, so files stay
+                yours). Refuses /, system dirs, \$HOME and sensitive dirs
+                such as ~/.ssh. Bare \`$PROG ...\` is exactly this.
+  home [args]   Run OpenCode in the dedicated workspace
+                (~/opengoose-workspace from the .deb, ./workspace from a
+                checkout) as uid 10001. Args override the container
+                command \`opencode\` (e.g. \`$PROG home opencode run "hi"\`).
+  shell       Shell inside a throwaway sandbox container (debugging)
+  verify      Run the in-container security probes (/opt/verify.sh)
+  logs [svc]  Tail gateway (default) / proxy / opencode logs
+  sessions    List saved sessions by directory (both modes' host DBs)
+  sessions-remap <path>
+              Re-file pre-host-path sessions (directory=/work) under
+              <path> in both DBs, with backups (asks first; --yes skips)
+  down        Stop gateway + proxy (workspace and sessions are kept)
+  purge       Stop everything AND delete session state volume (asks first)
+  pin         Print current egress-proxy image digest (for pinning)
+  version     Print wrapper + sandbox OpenCode version
+
+Options:
+  --gvisor    Run the agent under gVisor/runsc (needs gVisor on the host)
+
+Environment:
+  OPS_ENGINE=docker|podman   Container engine (default: auto-detect)
+  OPS_STATE_DIR=...          Per-user state directory
+  OPS_WORKSPACE=...          Host directory bind-mounted at the same path in the container
+  OPS_POLICY=...             Override managed opencode.jsonc (admin use)
+  OPS_USER=uid:gid           Container user (default 10001:10001; goose
+                             defaults to your host id so files stay yours)
+  OPENCODE_CHANNEL=latest|pinned  Base image channel (default latest:
+                             newest GitHub release, checked every launch
+                             and pulled/rebuilt when it changes; pinned =
+                             digest shipped in Dockerfile)
+  OPENCODE_BASE_IMAGE=...    Explicit base image ref (overrides channel)
+EOF
+}
+
+# ---- locate data tree (compose project template) ----------------------
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "${OPS_DATA:-}" ]; then
+  DATA_DIR=$OPS_DATA
+elif [ -f "$SCRIPT_DIR/../docker-compose.yml" ]; then
+  # Source checkout: bin/ sits next to docker-compose.yml. (For the
+  # installed /usr/bin/opengoose this path does not exist.)
+  DATA_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+elif [ -f /usr/share/opengoose/docker-compose.yml ]; then
+  DATA_DIR=/usr/share/opengoose
+else
+  echo "$PROG: cannot find sandbox data tree (docker-compose.yml)" >&2
+  echo "  looked in: \$OPS_DATA, $SCRIPT_DIR/.., /usr/share/opengoose" >&2
+  exit 1
+fi
+PTY_HELPER=$DATA_DIR/bin/opengoose-pty.py
+
+# ---- per-user state ----------------------------------------------------
+if [ -n "${OPS_STATE_DIR:-}" ]; then
+  STATE_DIR=$OPS_STATE_DIR
+elif [ "$DATA_DIR" = /usr/share/opengoose ]; then
+  STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/$PROG
+else
+  STATE_DIR=$DATA_DIR/.opengoose
+fi
+PROJECT_DIR=$STATE_DIR/project
+ENV_FILE=$STATE_DIR/.env
+if [ -n "${OPS_WORKSPACE:-}" ]; then
+  WORKSPACE=$OPS_WORKSPACE
+elif [ "$DATA_DIR" = /usr/share/opengoose ]; then
+  WORKSPACE=$HOME/opengoose-workspace
+else
+  WORKSPACE=$DATA_DIR/workspace
+fi
+mkdir -p "$STATE_DIR"
+# The state tree holds saved /connect credentials, session DBs and rendered
+# proxy configs. Keep the directory itself private to the host user; the
+# bind-mounted leaf directories are made writable for the container uid below.
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+
+# Host-backed OpenCode dirs: sessions/DB+auth, global config, and cache
+# persist on the HOST (bind-mounted into the container) instead of in a
+# Docker volume / ephemeral tmpfs, so they survive `down`, project
+# renames, and container removal. Separate subtrees per mode (normal =
+# uid 10001, goose = host uid) so DB files never cross uid ownership.
+# Layout: <base>/<mode>/{state,config,cache} where base defaults to
+# $STATE_DIR/home (override with OPS_HOST_HOME).
+host_home_dir() {  # $1 = "" (normal) or "-goose"
+  _mode=normal; [ "$1" = "-goose" ] && _mode=goose
+  if [ -n "${OPS_HOST_HOME:-}" ]; then
+    printf '%s/%s' "$OPS_HOST_HOME" "$_mode"
+  else
+    printf '%s/home/%s' "$STATE_DIR" "$_mode"
+  fi
+}
+
+prepare_host_home() {
+  HOST_HOME_MODE=$(host_home_dir "$PROJ_SUFFIX")
+  mkdir -p "$HOST_HOME_MODE/state" "$HOST_HOME_MODE/config" "$HOST_HOME_MODE/cache"
+  chmod 700 "$HOST_HOME_MODE" 2>/dev/null || true
+  # Non-host-uid container (normal mode) needs write access to bind dirs.
+  # The 0700 mode-holder parent above keeps other local users out.
+  if [ "${OPS_USER:-10001:10001}" != "$(id -u):$(id -g)" ]; then
+    chmod 0777 "$HOST_HOME_MODE/state" "$HOST_HOME_MODE/config" "$HOST_HOME_MODE/cache" 2>/dev/null || true
+  fi
+  seed_host_opencode_config "$HOST_HOME_MODE/config"
+  migrate_volume_state "$HOST_HOME_MODE/state"
+  export OPS_STATE_HOST="$HOST_HOME_MODE/state"
+  export OPS_CONFIG_HOST="$HOST_HOME_MODE/config"
+  export OPS_CACHE_HOST="$HOST_HOME_MODE/cache"
+}
+
+# One-time copy of session state from the legacy named volume (created
+# by pre-host-bind versions) into the host state dir, if the host dir
+# has no DB yet. Runs via a throwaway container as the target uid so
+# file ownership lands correctly for the mode.
+migrate_volume_state() {
+  [ -f "$1/opencode/opencode.db" ] && return 0
+  _vol="${PROJ_BASE}${PROJ_SUFFIX}_state"
+  $ENGINE volume inspect "$_vol" >/dev/null 2>&1 || return 0
+  _img=$(sed -n 's/^OPENCODE_VERSION=//p' "$EFF_ENV" | tail -n 1)
+  [ -n "$_img" ] || return 0
+  echo "$PROG: migrating session state from volume $_vol to $1 (one-time)" >&2
+  $ENGINE run --rm --user "${OPS_USER:-10001:10001}" \
+    -v "$_vol:/src:ro" -v "$1:/dst" \
+    --entrypoint /bin/sh "opengoose:$_img" -c \
+    'mkdir -p /dst/opencode && cp -a /src/opencode/. /dst/opencode/ 2>/dev/null; true' >/dev/null 2>&1 || true
+}
+
+# Host OpenCode locations. These are read-only import sources; opengoose
+# never modifies the user's own OpenCode installation.
+host_opencode_config_dir() {
+  printf '%s/opencode' "${XDG_CONFIG_HOME:-$HOME/.config}"
+}
+
+host_opencode_auth_file() {
+  printf '%s/opencode/auth.json' "${XDG_DATA_HOME:-$HOME/.local/share}"
+}
+
+# Print the API key for a provider from an OpenCode auth.json file, if the
+# entry is a plain API credential. OAuth/other credential kinds are left
+# alone (the gateway needs provider API keys).
+auth_json_provider_key() {
+  _aj_file=$1; _aj_prov=$2
+  [ -f "$_aj_file" ] || return 1
+  python3 -c '
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+entry = data.get(sys.argv[2]) if isinstance(data, dict) else None
+if not isinstance(entry, dict):
+    sys.exit(1)
+if entry.get("type") not in (None, "", "api"):
+    sys.exit(1)
+key = entry.get("key") or entry.get("apiKey")
+if not isinstance(key, str) or not key.strip():
+    sys.exit(1)
+print(key.strip())
+' "$_aj_file" "$_aj_prov" 2>/dev/null
+}
+
+auth_json_has_provider_key() {
+  [ -n "$(auth_json_provider_key "$1" "$2" 2>/dev/null || true)" ]
+}
+
+# Seed the sandbox global config once from the user's existing OpenCode
+# config (regular files only; skip plugin/skill code dirs and symlinks).
+# The copy lives in private host-backed state; the host tree is untouched.
+seed_host_opencode_config() {
+  [ "${OPS_IMPORT_HOST_CONFIG:-1}" = 0 ] && return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  _shc_dst=$1
+  _shc_src=$(host_opencode_config_dir)
+  [ -d "$_shc_src" ] || return 0
+  [ "$_shc_src" = "$_shc_dst" ] && return 0
+  [ -z "$(find "$_shc_dst" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)" ] || return 0
+  if python3 - "$_shc_src" "$_shc_dst" <<'PYINNER' 2>/dev/null
+import os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+skip = {"plugins", "plugin", "skills", "node_modules", ".git", ".cache"}
+copied = 0
+for root, dirs, files in os.walk(src):
+    dirs[:] = [d for d in dirs if d not in skip and not os.path.islink(os.path.join(root, d))]
+    rel = os.path.relpath(root, src)
+    target = dst if rel == "." else os.path.join(dst, rel)
+    try:
+        os.makedirs(target, exist_ok=True)
+        os.chmod(target, 0o777)
+    except OSError:
+        continue
+    for name in files:
+        sp = os.path.join(root, name)
+        if os.path.islink(sp) or not os.path.isfile(sp):
+            continue
+        try:
+            tp = os.path.join(target, name)
+            shutil.copy2(sp, tp)
+            os.chmod(tp, 0o666)
+            copied += 1
+        except OSError:
+            pass
+sys.exit(0 if copied else 1)
+PYINNER
+  then
+    echo "$PROG: imported OpenCode config from $_shc_src into $_shc_dst (one-time copy; host OpenCode untouched)" >&2
+  fi
+  unset _shc_src _shc_dst
+}
+
+# Admin defaults shipped by the .deb (never contains secrets).
+ADMIN_DEFAULTS=/etc/opengoose/defaults.conf
+[ -f "$ADMIN_DEFAULTS" ] || ADMIN_DEFAULTS=""
+
+# Whitelisted keys we will ever copy out of env files. Anything else in
+# a .env (shell syntax, extra exports) is ignored, never sourced.
+ENV_KEYS="ANTHROPIC_API_KEY OPENROUTER_API_KEY OPENCODE_VERSION OPENCODE_CHANNEL OPENCODE_BASE_IMAGE UPSTREAM_PROXY ANTHROPIC_UPSTREAM OPENROUTER_UPSTREAM SQUID_IMAGE \
+SANDBOX_GW_SUBNET SANDBOX_GATEWAY_IP SANDBOX_PROXY_SUBNET SANDBOX_PROXY_IP"
+
+vals_from_env_file() {  # vals_from_env_file <file> -> KEY=value lines (last wins handled by caller order)
+  [ -f "$1" ] || return 0
+  for k in $ENV_KEYS; do
+    v=$(sed -n "s/^$k=//p" "$1" | tail -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    # Only emit non-empty (except allow clearing via explicit empty is useless)
+    [ -n "$v" ] && printf '%s=%s\n' "$k" "$v"
+  done
+}
+
+baked_version() {
+  if [ -f "$DATA_DIR/VERSION" ]; then tr -d ' \n\r\t' < "$DATA_DIR/VERSION"; return 0; fi
+  if [ -f "$DATA_DIR/opencode-version.txt" ]; then tr -d ' \n\r\t' < "$DATA_DIR/opencode-version.txt"; return 0; fi
+  return 0
+}
+
+ensure_env_file() {
+  if [ ! -f "$ENV_FILE" ]; then
+    cp "$DATA_DIR/.env.example" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    echo "$PROG: created $ENV_FILE" >&2
+  fi
+  chmod 600 "$ENV_FILE" 2>/dev/null || true
+}
+
+# Per-user managed-policy copy. The wrapper seeds it from the shipped policy
+# so users can enable things like MCP in one place, but it must not pin an
+# old release forever: remember the last shipped copy in .policy.shipped.jsonc.
+# Unedited copies are refreshed; user-edited copies are preserved. A pre-1.6
+# auto-seeded copy from the old GHCR beta template is backed up and replaced
+# because it silently lacks the V2 policies/permissions layers.
+ensure_state_policy() {
+  _sp="$STATE_DIR/opencode.jsonc"
+  _shipped="$DATA_DIR/policy/opencode.jsonc"
+  _stamp="$STATE_DIR/.policy.shipped.jsonc"
+  [ -f "$_shipped" ] || return 0
+  if [ ! -f "$_sp" ]; then
+    cp "$_shipped" "$_sp" 2>/dev/null || return 0
+    cp "$_shipped" "$_stamp" 2>/dev/null || true
+    chmod 644 "$_sp" 2>/dev/null || true
+    chmod 600 "$_stamp" 2>/dev/null || true
+    return 0
+  fi
+  if [ -f "$_stamp" ] && cmp -s "$_sp" "$_stamp"; then
+    if ! cmp -s "$_sp" "$_shipped"; then
+      cp "$_shipped" "$_sp" 2>/dev/null || return 0
+      cp "$_shipped" "$_stamp" 2>/dev/null || true
+      chmod 644 "$_sp" 2>/dev/null || true
+      chmod 600 "$_stamp" 2>/dev/null || true
+      echo "$PROG: refreshed managed policy copy (was unmodified shipped policy)" >&2
+    fi
+    return 0
+  fi
+  if [ ! -f "$_stamp" ]; then
+    # First run after upgrading from a pre-1.6 install (no stamp file).
+    # Detect the old auto-seeded April-beta template, back it up and refresh.
+    if grep -q 'Written for the pinned GHCR beta' "$_sp" 2>/dev/null \
+       || { ! grep -q '"policies"' "$_sp" 2>/dev/null && grep -q '"enabled_providers"' "$_sp" 2>/dev/null; }; then
+      cp "$_sp" "$STATE_DIR/opencode.jsonc.pre-1.6.bak" 2>/dev/null || true
+      chmod 600 "$STATE_DIR/opencode.jsonc.pre-1.6.bak" 2>/dev/null || true
+      cp "$_shipped" "$_sp" 2>/dev/null || return 0
+      cp "$_shipped" "$_stamp" 2>/dev/null || true
+      chmod 644 "$_sp" 2>/dev/null || true
+      chmod 600 "$_stamp" 2>/dev/null || true
+      echo "$PROG: replaced legacy beta managed policy with the current policy (backup: $STATE_DIR/opencode.jsonc.pre-1.6.bak)" >&2
+    else
+      # Treat as a user-customised override: keep it, but record the current
+      # shipped version so future upgrades never overwrite the customisation.
+      cp "$_shipped" "$_stamp" 2>/dev/null || true
+      chmod 600 "$_stamp" 2>/dev/null || true
+    fi
+  fi
+}
+
+# Build the effective env file: .env.example seed < admin defaults <
+# per-user .env < shell. The seed layer guarantees every ${VAR:?} in
+# docker-compose.yml interpolates even for `down`/`doctor` before init.
+effective_env() {
+  EFF_ENV=$STATE_DIR/.env.effective
+  IMPORTED_HOST_AUTH=""
+  : > "$EFF_ENV"
+  vals_from_env_file "$DATA_DIR/.env.example" >> "$EFF_ENV" || true
+  [ -n "$ADMIN_DEFAULTS" ] && vals_from_env_file "$ADMIN_DEFAULTS" >> "$EFF_ENV" || true
+  vals_from_env_file "$ENV_FILE" >> "$EFF_ENV" || true
+  # shell environment wins for non-secret knobs only
+  for k in OPENCODE_VERSION OPENCODE_CHANNEL OPENCODE_BASE_IMAGE UPSTREAM_PROXY ANTHROPIC_UPSTREAM OPENROUTER_UPSTREAM SQUID_IMAGE \
+           SANDBOX_GW_SUBNET SANDBOX_GATEWAY_IP SANDBOX_PROXY_SUBNET SANDBOX_PROXY_IP; do
+    eval "v=\${$k:-}"
+    [ -n "$v" ] && printf '%s=%s\n' "$k" "$v" >> "$EFF_ENV"
+  done
+  # Fill pinned version from the .deb (VERSION) if still unset.
+  if ! grep -q '^OPENCODE_VERSION=.' "$EFF_ENV"; then
+    v=$(baked_version)
+    [ -n "$v" ] && printf 'OPENCODE_VERSION=%s\n' "$v" >> "$EFF_ENV"
+  fi
+  # If the user has no key in .env (and has not connected that provider
+  # inside the sandbox TUI), borrow the host OpenCode auth.json API key
+  # for the gateway only. The key goes into the 0600 effective env file
+  # consumed by the gateway; the agent container keeps its dummy sentinel.
+  import_host_auth_to_effective_env
+  chmod 600 "$EFF_ENV"
+}
+
+sync_project() {
+  mkdir -p "$PROJECT_DIR" "$WORKSPACE"
+  # The agent runs as uid 10001, which is (almost) never your host uid:
+  # the bind-mounted workspace must be writable by it or nothing in the workspace
+  # works. On a single-user host 0777 is the pragmatic choice; on a
+  # multi-user host point OPS_WORKSPACE at a dir only you can reach and
+  # acl/chown accordingly (this chmod is then a no-op surprise — see README).
+  # Skipped when running as your host uid (goose mode): your own files are
+  # already writable by you, and 0777 on your project dir would be a
+  # gratuitous world-writable hole.
+  if [ "$OPS_KEEP_WORKSPACE_PERMS" != 1 ] && [ "${OPS_USER:-10001:10001}" != "$(id -u):$(id -g)" ]; then
+    chmod 0777 "$WORKSPACE" 2>/dev/null || true
+  fi
+  rm -rf "$PROJECT_DIR/gateway" "$PROJECT_DIR/proxy" "$PROJECT_DIR/policy" "$PROJECT_DIR/images"
+  for f in docker-compose.yml compose.gvisor.yml .env.example opencode-version.txt; do
+    cp "$DATA_DIR/$f" "$PROJECT_DIR/$f"
+  done
+  cp -a "$DATA_DIR/gateway" "$DATA_DIR/proxy" "$DATA_DIR/policy" "$DATA_DIR/images" "$PROJECT_DIR/"
+  # If an upstream proxy is configured (per-user .env, admin defaults or
+  # shell), chain the egress proxy through it (some hosts only have working
+  # egress via their proxy, e.g. xray). Generated into the effective
+  # squid.conf copy; the shipped file in proxy/squid.conf stays the template.
+  # Supports http://[user:pass@]host:port.
+  _up=""
+  if [ -f "$EFF_ENV" ]; then
+    _up=$(sed -n 's/^UPSTREAM_PROXY=//p' "$EFF_ENV" 2>/dev/null | tail -n 1)
+  fi
+  [ -z "$_up" ] && _up=${UPSTREAM_PROXY:-}
+  case "$_up" in
+    http://*|https://*)
+      _hp=$(printf '%s' "$_up" | sed -e 's|.*://||' -e 's|/.*$||' -e 's|^.*@||')
+      _auth=$(printf '%s' "$_up" | sed -n 's|.*://\([^@]*\)@.*|\1|p')
+      _phost=${_hp%:*}; _pport=${_hp##*:}
+      [ "$_phost" = "$_pport" ] && _pport=80
+      {
+        echo ""
+        echo "# --- generated by opengoose wrapper from UPSTREAM_PROXY ---"
+        if [ -n "$_auth" ]; then
+          printf 'cache_peer %s parent %s 0 no-query originserver name=upstream connect-timeout=10 login=%s password=%s\n' "$_phost" "$_pport" "${_auth%%:*}" "${_auth#*:}"
+        else
+          printf 'cache_peer %s parent %s 0 no-query originserver name=upstream connect-timeout=10\n' "$_phost" "$_pport"
+        fi
+        echo "never_direct allow all"
+      } >> "$PROJECT_DIR/proxy/squid.conf"
+      # The rendered copy may contain proxy credentials: keep it private.
+      chmod 600 "$PROJECT_DIR/proxy/squid.conf" 2>/dev/null || true
+      ;;
+  esac
+  unset _up _hp _auth _phost _pport
+  [ -f "$DATA_DIR/VERSION" ] && cp "$DATA_DIR/VERSION" "$PROJECT_DIR/VERSION" || true
+}
+
+# ---- container engine --------------------------------------------------
+ENGINE=""
+detect_engine() {
+  if [ -n "${OPS_ENGINE:-}" ]; then ENGINE=$OPS_ENGINE; return 0; fi
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 \
+     && { docker compose version >/dev/null 2>&1 || command -v docker-compose >/dev/null 2>&1; }; then
+    ENGINE=docker; return 0
+  fi
+  if command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1 \
+     && { podman compose version >/dev/null 2>&1 || command -v podman-compose >/dev/null 2>&1; }; then
+    ENGINE=podman; return 0
+  fi
+  return 1
+}
+
+# Run a command, optionally through the pty bridge (bin/opengoose-pty.py)
+# which translates Enter for the benefit of the TUI parser (see there).
+run_with_pty() {
+  if [ "$USE_PTY" = 1 ] && [ -t 0 ] && [ -t 1 ] \
+     && command -v python3 >/dev/null 2>&1 && [ -f "$PTY_HELPER" ]; then
+    python3 "$PTY_HELPER" "$@"
+  else
+    "$@"
+  fi
+}
+
+compose_cmd() {
+  # compose_cmd <args...>  — args are passed through to compose verbatim.
+  _f1="-f $PROJECT_DIR/docker-compose.yml"
+  _f2=""
+  [ "$WITH_GVISOR" = 1 ] && _f2="-f $PROJECT_DIR/compose.gvisor.yml"
+  case "$ENGINE" in
+    docker)
+      if docker compose version >/dev/null 2>&1; then
+        # shellcheck disable=SC2086
+        run_with_pty docker compose -p "$PROJ_BASE$PROJ_SUFFIX" --env-file "$EFF_ENV" $_f1 $_f2 "$@"
+      else
+        # shellcheck disable=SC2086
+        run_with_pty docker-compose -p "$PROJ_BASE$PROJ_SUFFIX" --env-file "$EFF_ENV" $_f1 $_f2 "$@"
+      fi ;;
+    podman)
+      # podman-compose takes config from the process environment.
+      while IFS='=' read -r k v; do export "$k=$v"; done < "$EFF_ENV"
+      export OPS_BUILD_CONTEXT=$PROJECT_DIR OPS_WORKSPACE=${OPS_WORKSPACE:-$WORKSPACE}
+      if podman compose version >/dev/null 2>&1; then
+        # shellcheck disable=SC2086
+        run_with_pty podman compose $_f1 $_f2 "$@"
+      else
+        # shellcheck disable=SC2086
+        run_with_pty podman-compose $_f1 $_f2 "$@"
+      fi ;;
+    *) echo "$PROG: internal error: unknown engine '$ENGINE'" >&2; return 1 ;;
+  esac
+}
+
+# Migrate known-stale .env values from older releases (exact matches
+# only; user-customized values are never touched).
+migrate_env_file() {
+  [ -f "$ENV_FILE" ] || return 0
+  for _stale_ver in \
+    '0.0.0-beta-202608110357' \
+    '0.0.0-beta-202604192340'; do
+    if grep -q "^OPENCODE_VERSION=$_stale_ver\$" "$ENV_FILE"; then
+      sed -i "/^OPENCODE_VERSION=$_stale_ver\$/d" "$ENV_FILE"
+      echo "$PROG: removed stale OPENCODE_VERSION=$_stale_ver from $ENV_FILE (current release resolution applies)" >&2
+    fi
+  done
+  unset _stale_ver
+}
+
+# Resolve the OpenCode base image for this launch.
+#   OPENCODE_BASE_IMAGE (shell env)  -> used verbatim (escape hatch)
+#   OPENCODE_CHANNEL=pinned          -> digest shipped in the Dockerfile
+#   OPENCODE_CHANNEL=latest (default)-> newest GitHub release tag, checked
+#     on every launch. The release cache is only an offline fallback. When
+#     the release changes (or its agent image is missing), pull the new
+#     base image and rebuild the agent image. Pull/build failures warn and
+#     fall back to the newest locally built agent image.
+PINNED_BASE_IMAGE="ghcr.io/anomalyco/opencode@sha256:74533198ef795e10c1c9ba5379cf3df6c4ca7368574560c5cddfb0d926803f7e"
+RESOLVE_LATEST=0
+
+pinned_base_image() {
+  # Keep the single pinned digest in the Dockerfile authoritative when present.
+  _pbi=""
+  if [ -f "$DATA_DIR/images/opencode/Dockerfile" ]; then
+    _pbi=$(sed -n 's/^ARG BASE_IMAGE=//p' "$DATA_DIR/images/opencode/Dockerfile" 2>/dev/null | head -n 1)
+  fi
+  [ -n "$_pbi" ] || _pbi=$PINNED_BASE_IMAGE
+  printf '%s' "$_pbi"
+}
+
+image_present() {
+  $ENGINE image inspect "$1" >/dev/null 2>&1
+}
+
+latest_release_version() {
+  _cache=$STATE_DIR/latest-release.json
+  _ver=""
+  # Always ask GitHub first; use the saved value only when offline/rate-limited.
+  if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    _tmp=$(mktemp "$STATE_DIR/.rel.XXXXXX" 2>/dev/null || true)
+    if [ -n "$_tmp" ] && curl -fsSL -m 20 https://api.github.com/repos/anomalyco/opencode/releases/latest -o "$_tmp" 2>/dev/null; then
+      _ver=$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1])).get("tag_name",""); print(t[1:] if t.startswith("v") else t)' "$_tmp" 2>/dev/null || true)
+      if [ -n "$_ver" ]; then
+        python3 -c 'import json,sys; json.dump({"version":sys.argv[1]}, open(sys.argv[2],"w"))' "$_ver" "$_cache" 2>/dev/null || true
+      fi
+    fi
+    [ -n "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+  fi
+  if [ -z "$_ver" ] && [ -f "$_cache" ]; then
+    _ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$_cache" 2>/dev/null || true)
+  fi
+  [ -n "$_ver" ] || _ver=$(baked_version)
+  [ -n "$_ver" ] || _ver=2.5.1
+  printf '%s' "$_ver"
+}
+
+resolve_base_image() {
+  if [ -z "${OPENCODE_BASE_IMAGE:-}" ] && [ -f "$EFF_ENV" ]; then
+    OPENCODE_BASE_IMAGE=$(sed -n 's/^OPENCODE_BASE_IMAGE=//p' "$EFF_ENV" 2>/dev/null | tail -n 1)
+  fi
+  if [ -n "${OPENCODE_BASE_IMAGE:-}" ]; then
+    BASE_IMAGE=$OPENCODE_BASE_IMAGE; export BASE_IMAGE; return 0
+  fi
+  _channel=${OPENCODE_CHANNEL:-$(sed -n 's/^OPENCODE_CHANNEL=//p' "$EFF_ENV" 2>/dev/null | tail -n 1)}
+  [ -z "$_channel" ] && _channel=latest
+  export OPENCODE_CHANNEL="$_channel"
+  if [ "$_channel" = pinned ]; then
+    BASE_IMAGE=$(pinned_base_image); export BASE_IMAGE
+    _pv=$(baked_version)
+    [ -n "$_pv" ] && export OPENCODE_VERSION="$_pv"
+    return 0
+  fi
+  _ver=$(latest_release_version)
+  _img="ghcr.io/anomalyco/opencode:$_ver"
+  _rec=""
+  if [ -f "$STATE_DIR/opencode-version.record" ]; then
+    _rec=$(tr -d ' \n\r\t' < "$STATE_DIR/opencode-version.record" 2>/dev/null || true)
+  fi
+  # Fast path: the newest release is already built locally. We still check
+  # GitHub on every launch above, so a newer release is picked up next time.
+  if [ "$_ver" = "$_rec" ] && image_present "opengoose:$_ver"; then
+    BASE_IMAGE=$_img
+    export BASE_IMAGE OPENCODE_VERSION="$_ver"
+    return 0
+  fi
+  _need_build=0
+  if [ "$_ver" != "$_rec" ] || ! image_present "opengoose:$_ver"; then
+    _need_build=1
+  fi
+  _pulled=0
+  if $ENGINE pull "$_img" >/dev/null 2>&1; then
+    _pulled=1
+    _digest=$($ENGINE image inspect --format '{{index .RepoDigests 0}}' "$_img" 2>/dev/null || true)
+    _old_digest=""
+    if [ -f "$STATE_DIR/base-image-digest" ]; then
+      _old_digest=$(cat "$STATE_DIR/base-image-digest" 2>/dev/null || true)
+    fi
+    [ -n "$_digest" ] && [ "$_digest" != "$_old_digest" ] && _need_build=1
+    if [ "$_need_build" = 1 ]; then
+      if [ -n "$_rec" ] && [ "$_ver" != "$_rec" ]; then
+        echo "$PROG: OpenCode $_rec -> $_ver; rebuilding agent image" >&2
+      elif [ -n "$_rec" ] && [ "$_ver" = "$_rec" ]; then
+        echo "$PROG: OpenCode base image updated ($_img); rebuilding agent image" >&2
+      else
+        echo "$PROG: building OpenCode $_ver agent image" >&2
+      fi
+      BASE_IMAGE=$_img
+      export BASE_IMAGE OPENCODE_VERSION="$_ver"
+      effective_env
+      if compose_cmd build opencode >/dev/null 2>&1; then
+        [ -n "$_digest" ] && printf '%s' "$_digest" > "$STATE_DIR/base-image-digest" 2>/dev/null || true
+        printf '%s' "$_ver" > "$STATE_DIR/opencode-version.record" 2>/dev/null || true
+        return 0
+      fi
+      echo "$PROG: warning: agent image rebuild for $_ver failed" >&2
+    else
+      BASE_IMAGE=$_img
+      export BASE_IMAGE OPENCODE_VERSION="$_ver"
+      effective_env
+      return 0
+    fi
+  else
+    echo "$PROG: warning: could not pull $_img (offline?)" >&2
+  fi
+  # Fall back to the newest locally built agent image so an offline launch
+  # or a failed rebuild does not break a working install.
+  for _fb in "$_rec" "$(baked_version)"; do
+    [ -n "$_fb" ] || continue
+    if image_present "opengoose:$_fb"; then
+      if [ "$_fb" != "$_ver" ]; then
+        echo "$PROG: using locally built OpenCode $_fb" >&2
+      fi
+      BASE_IMAGE="ghcr.io/anomalyco/opencode:$_fb"
+      export BASE_IMAGE OPENCODE_VERSION="$_fb"
+      effective_env
+      return 0
+    fi
+  done
+  # Nothing usable locally: keep the resolved version; compose will report
+  # the missing image/build error rather than silently pinning an old build.
+  BASE_IMAGE=$_img
+  export BASE_IMAGE OPENCODE_VERSION="$_ver"
+  effective_env
+  if [ "$_pulled" = 1 ]; then
+    echo "$PROG: warning: could not build OpenCode $_ver and no previous image is available" >&2
+  fi
+  return 0
+}
+
+# key_status <file> <KEY> <placeholder> -> set|placeholder|missing
+key_status() {
+  if [ ! -f "$1" ]; then printf 'missing'; return 0; fi
+  _ks_v=$(sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  if [ -z "$_ks_v" ]; then printf 'missing'
+  elif [ "$_ks_v" = "$3" ]; then printf 'placeholder'
+  else printf 'set'; fi
+}
+
+# Where a provider credential will come from: env|sandbox|host|none.
+# Never prints credential material.
+provider_auth_source() {
+  _pas_prov=$1; _pas_var=$2; _pas_ph=$3
+  if [ "$(key_status "$ENV_FILE" "$_pas_var" "$_pas_ph")" = set ]; then
+    printf env; return 0
+  fi
+  if auth_json_has_provider_key "$(host_home_dir "$PROJ_SUFFIX")/state/opencode/auth.json" "$_pas_prov"; then
+    printf sandbox; return 0
+  fi
+  if auth_json_has_provider_key "$(host_opencode_auth_file)" "$_pas_prov"; then
+    printf host; return 0
+  fi
+  printf none
+}
+
+keys_ready() {
+  [ "$(provider_auth_source anthropic ANTHROPIC_API_KEY sk-ant-REPLACE_ME)" != none ] \
+    || [ "$(provider_auth_source openrouter OPENROUTER_API_KEY sk-or-REPLACE_ME)" != none ]
+}
+
+# Append host OpenCode API keys to .env.effective for gateway injection when
+# the per-user .env does not set them and the sandbox TUI auth has not.
+import_host_auth_to_effective_env() {
+  _iha_host=$(host_opencode_auth_file)
+  [ -f "$_iha_host" ] || return 0
+  _iha_sb="$(host_home_dir "$PROJ_SUFFIX")/state/opencode/auth.json"
+  for _iha_spec in \
+    'anthropic ANTHROPIC_API_KEY sk-ant-REPLACE_ME' \
+    'openrouter OPENROUTER_API_KEY sk-or-REPLACE_ME'; do
+    # shellcheck disable=SC2086
+    set -- $_iha_spec
+    _iha_prov=$1; _iha_var=$2; _iha_ph=$3
+    if [ "$(key_status "$EFF_ENV" "$_iha_var" "$_iha_ph")" = set ]; then continue; fi
+    if auth_json_has_provider_key "$_iha_sb" "$_iha_prov"; then continue; fi
+    _iha_val=$(auth_json_provider_key "$_iha_host" "$_iha_prov" 2>/dev/null || true)
+    [ -n "$_iha_val" ] || continue
+    sed -i "/^$_iha_var=/d" "$EFF_ENV" 2>/dev/null || true
+    printf '%s=%s\n' "$_iha_var" "$_iha_val" >> "$EFF_ENV"
+    IMPORTED_HOST_AUTH="${IMPORTED_HOST_AUTH:+$IMPORTED_HOST_AUTH }$_iha_prov"
+    unset _iha_val
+  done
+  unset _iha_host _iha_sb _iha_spec _iha_prov _iha_var _iha_ph
+}
+
+prepare() {
+  ensure_env_file || return 1
+  migrate_env_file
+  ensure_state_policy
+  effective_env
+  sync_project
+  if ! keys_ready; then
+    # Never block launching on key setup: warn once and open OpenCode.
+    # The user can set ANTHROPIC_API_KEY / OPENROUTER_API_KEY in $ENV_FILE
+    # (gateway injection mode) or connect inside the TUI via /connect
+    # (gateway passthrough mode — see README "API key modes").
+    if [ "$REQUIRE_KEY" = 1 ]; then
+      echo "$PROG: no provider credential found — opening OpenCode anyway." >&2
+      echo "  Use /connect in the TUI, sign in with your host OpenCode, or set a key in $ENV_FILE for gateway injection. ($PROG doctor shows details)" >&2
+    else
+      echo "$PROG: warning: no provider credential found (use host/TUI OpenCode auth or set a key in $ENV_FILE)" >&2
+    fi
+  fi
+  if ! grep -q '^OPENCODE_VERSION=.' "$EFF_ENV"; then
+    echo "$PROG: OPENCODE_VERSION is not set in $ENV_FILE" >&2
+    echo "  Install the .deb (bakes the pinned version) or set OPENCODE_VERSION in $ENV_FILE. Refusing to build unpinned." >&2
+    return 1
+  fi
+  detect_engine || {
+    echo "$PROG: no working container engine found." >&2
+    echo "  Install one of:  sudo apt install docker.io docker-compose   (Debian: standalone Compose v2)" >&2
+    echo "                   sudo apt install podman podman-compose      (rootless alternative)" >&2
+    echo "  Docker-group membership grants root-equivalent power; see README.md before adding yourself." >&2
+    return 1
+  }
+  cleanup_legacy_networks
+  prepare_host_home
+  export OPS_BUILD_CONTEXT=$PROJECT_DIR
+  export OPS_WORKSPACE=$WORKSPACE
+  # Terminal type for the agent container. Interactive TUI launches go
+  # through the pty bridge (USE_PTY=1), which translates Enter to the
+  # Kitty sequence — so force kitty TERM there regardless of host TERM
+  # (the TUI parser expects Kitty Enter without negotiating the mode).
+  # Other commands pass your TERM through.
+  if [ "$USE_PTY" = 1 ]; then
+    export OPS_TERM=xterm-kitty
+  else
+    export OPS_TERM=${OPS_TERM:-${TERM:-xterm-256color}}
+  fi
+  # Build-time package fetches (apk/apt/curl in image builds) use the
+  # same upstream proxy as LLM traffic. If your shell already exports a
+  # proxy it wins; otherwise fall back to UPSTREAM_PROXY from .env.
+  if grep -q '^UPSTREAM_PROXY=.' "$EFF_ENV"; then
+    _up=$(sed -n 's/^UPSTREAM_PROXY=//p' "$EFF_ENV" | tail -n 1)
+    [ -z "${HTTP_PROXY:-}" ] && export HTTP_PROXY="$_up"
+    [ -z "${HTTPS_PROXY:-}" ] && export HTTPS_PROXY="$_up"
+    [ -z "${http_proxy:-}" ] && export http_proxy="$_up"
+    [ -z "${https_proxy:-}" ] && export https_proxy="$_up"
+    unset _up
+  fi
+  OPS_POLICY=$(policy_file); export OPS_POLICY
+  export OPS_AGENTS=$PROJECT_DIR/policy/AGENTS.md
+  export OPS_SQUID_CONF=$PROJECT_DIR/proxy/squid.conf
+  if [ "$RESOLVE_LATEST" = 1 ]; then
+    resolve_base_image
+  fi
+}
+
+# Remove orphaned networks from previous project lineages (e.g.
+# pre-ghcr1 "opengoose-<user>-goose_*"): they squat on the same static
+# subnets and block creation of current-lineage networks with a cryptic
+# "Pool overlaps" daemon error. Networks still attached to running
+# (legacy) containers are left alone; launches warn about them.
+cleanup_legacy_networks() {
+  [ -n "$ENGINE" ] || return 0
+  for net in $($ENGINE network ls --format '{{.Name}}' 2>/dev/null); do
+    case "$net" in
+      "$PROJ_BASE"_*|"$PROJ_BASE"-goose_*) continue ;;
+      "$PROG"-*)
+        cnt=$($ENGINE network inspect -f '{{len .Containers}}' "$net" 2>/dev/null || echo 0)
+        if [ "$cnt" = "0" ]; then
+          $ENGINE network rm "$net" >/dev/null 2>&1 \
+            && echo "$PROG: removed orphaned network $net (previous lineage)" >&2
+        elif [ "$REQUIRE_KEY" = 1 ]; then
+          echo "$PROG: warning: previous opengoose stack still running (network $net) — run '$PROG down' first; launch may fail with subnet overlap" >&2
+        fi ;;
+    esac
+  done
+}
+
+# Effective managed policy, precedence (high -> low):
+#   $OPS_POLICY  >  /etc/opengoose/opencode.jsonc (admin, deb)
+#                >  $STATE_DIR/opencode.jsonc (per-user copy made by init;
+#                   edit this to enable MCP servers — see README)
+#                >  shipped policy
+policy_file() {
+  if [ -n "${OPS_POLICY:-}" ]; then printf '%s' "$OPS_POLICY"; return 0; fi
+  if [ -f /etc/opengoose/opencode.jsonc ]; then
+    printf '%s' /etc/opengoose/opencode.jsonc; return 0
+  fi
+  if [ -f "$STATE_DIR/opencode.jsonc" ]; then printf '%s' "$STATE_DIR/opencode.jsonc"; return 0; fi
+  printf '%s' "$DATA_DIR/policy/opencode.jsonc"
+}
+
+# ---- goose mode: current directory as workspace, with guardrails -------
+# Mounting "$PWD" (at its host path) is only acceptable for a real project directory.
+# Refuse: /, system directories (/usr, /etc, ... and anything under them),
+# $HOME itself, ancestors of $HOME, and sensitive trees under $HOME
+# (~/.ssh, ~/.gnupg, ~/.aws, ~/.config, ~/.local, ...). The check runs on
+# the symlink-resolved canonical path. Depth < 2 (e.g. "/foo") is refused too:
+# a workspace is a project dir, not a top-level system dir.
+is_at_or_under() { case "$2" in "$1"|"$1"/*) return 0 ;; *) return 1 ;; esac; }
+
+goose_target_or_die() {
+  canon=$(CDPATH='' cd -- "$PWD" 2>/dev/null && pwd -P) || {
+    echo "$PROG: cannot resolve current directory" >&2; exit 2; }
+  die() { echo "$PROG: refusing to mount '$canon' as workspace: $1" >&2; exit 2; }
+  depth=$(printf '%s' "$canon" | tr -cd '/' | wc -c)
+  [ "$depth" -ge 2 ] || die "too shallow (depth < 2) — cd into a project directory first"
+  case "$canon" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var)
+      die "system directory" ;;
+  esac
+  for p in /usr /etc /var /opt /srv /boot /bin /sbin /lib /lib64 /proc /sys /dev /run; do
+    is_at_or_under "$p" "$canon" && die "inside system tree $p"
+  done
+  if [ -n "${HOME:-}" ]; then
+    [ "$canon" = "$HOME" ] && die "this is your home directory"
+    case "$HOME" in "$canon"/*) die "ancestor of your home directory" ;; esac
+    for s in .ssh .gnupg .aws .azure .config .local .cache .docker .kube .password-store; do
+      is_at_or_under "$HOME/$s" "$canon" && die "inside sensitive directory ~/$s"
+    done
+  fi
+  printf '%s' "$canon"
+}
+
+cmd_goose() {
+  target=$(goose_target_or_die)
+  WORKSPACE=$target
+  # Run as the host uid/gid so files the agent creates/edits stay yours
+  # (the default 10001 is for the shared/state workspace). Override with
+  # OPS_USER=10001:10001 opengoose for maximum isolation at the cost of
+  # uid-10001-owned files in your project.
+  OPS_USER=${OPS_USER:-$(id -u):$(id -g)}; export OPS_USER
+  # Separate Compose project => separate state volume and networks. The
+  # normal stack's volume holds uid-10001-owned session files the host-uid
+  # process cannot open (and vice versa); modes must not share state.
+  # Distinct default subnets too, so both stacks can run simultaneously
+  # (squid's ACL accepts both ranges; see proxy/squid.conf).
+  PROJ_SUFFIX=-goose
+  export SANDBOX_GW_SUBNET=${SANDBOX_GW_SUBNET:-172.28.1.0/24}
+  export SANDBOX_GATEWAY_IP=${SANDBOX_GATEWAY_IP:-172.28.1.10}
+  export SANDBOX_PROXY_SUBNET=${SANDBOX_PROXY_SUBNET:-172.29.1.0/24}
+  export SANDBOX_PROXY_IP=${SANDBOX_PROXY_IP:-172.29.1.11}
+  REQUIRE_KEY=1
+  USE_PTY=1
+  RESOLVE_LATEST=1
+  prepare
+  echo "$PROG (goose): mounting $target at its host path (agent runs as $(id -u):$(id -g) inside the container; all other sandbox controls unchanged)" >&2
+  echo "$PROG (goose): keep real secrets out of this directory — the agent can read/write all of it." >&2
+  compose_cmd up -d --force-recreate gateway proxy >/dev/null
+  if [ $# -gt 0 ]; then
+    compose_cmd run --rm opencode opencode "$@"
+  else
+    compose_cmd run --rm opencode
+  fi
+}
+
+cmd_init() {
+  _policy_existed=0
+  [ -f "$STATE_DIR/opencode.jsonc" ] && _policy_existed=1
+  if ensure_env_file; then
+    echo "$PROG: state ready at $STATE_DIR"
+  fi
+  migrate_env_file
+  effective_env
+  # Per-user managed-policy copy: edit this file (not the shipped one) to
+  # enable MCP servers etc. Unmodified copies are refreshed on upgrades;
+  # user-edited copies are preserved (see ensure_state_policy).
+  ensure_state_policy
+  if [ "$_policy_existed" = 0 ]; then
+    echo "$PROG: created $STATE_DIR/opencode.jsonc (your managed policy override; see README 'Enabling MCP')"
+  fi
+  sync_project
+  mkdir -p "$WORKSPACE"
+  # Fallback seed from the packaged/bundled version if the env file has no
+  # OPENCODE_VERSION line. Channel resolution still happens at launch.
+  if ! grep -q '^OPENCODE_VERSION=.' "$ENV_FILE"; then
+    _v=$(baked_version)
+    if [ -n "$_v" ]; then
+      printf 'OPENCODE_VERSION=%s\n' "$_v" >> "$ENV_FILE"
+      echo "$PROG: seeded OPENCODE_VERSION=$_v in $ENV_FILE"
+    fi
+  fi
+  echo "Next: configure model/provider in OpenCode's config or TUI (/connect); optionally set gateway keys in $ENV_FILE. Then run: $PROG doctor && $PROG verify"
+}
+
+cmd_doctor() {
+  OPS_KEEP_WORKSPACE_PERMS=1
+  effective_env
+  ensure_state_policy
+  sync_project
+  echo "$PROG doctor"
+  echo "  data dir    : $DATA_DIR"
+  echo "  state dir   : $STATE_DIR"
+  echo "  workspace   : $WORKSPACE"
+  echo "  container uid: ${OPS_USER:-10001:10001}"
+  echo "  compose proj : $PROJ_BASE$PROJ_SUFFIX (goose mode: $PROJ_BASE-goose, separate state volume)"
+  pf=$(policy_file); echo "  policy file  : $pf"
+  if [ "$pf" != "$DATA_DIR/policy/opencode.jsonc" ] && [ "$pf" != "$PROJECT_DIR/policy/opencode.jsonc" ]; then
+    if cmp -s "$pf" "$DATA_DIR/policy/opencode.jsonc" 2>/dev/null; then
+      echo "               (override, currently identical to shipped policy)"
+    else
+      echo "               (CUSTOM override — differs from shipped policy; re-sync it after upgrades to pick up new defaults)"
+    fi
+  fi
+  if grep -q '^UPSTREAM_PROXY=.' "$EFF_ENV" 2>/dev/null; then echo "  upstream proxy: set (LLM leg only; value not shown)"; else echo "  upstream proxy: <direct> (set UPSTREAM_PROXY=http://host.docker.internal:<port> in .env if direct egress is blocked)"; fi
+  echo "  host dirs   : state/config/cache persist on host under:"
+  echo "                $(host_home_dir "")/  (normal mode, uid 10001)"
+  echo "                $(host_home_dir "-goose")/  (goose mode, host uid) — override base with OPS_HOST_HOME"
+  echo "  env file    : $ENV_FILE ($(test -f "$ENV_FILE" && echo present || echo MISSING))"
+  [ -f "$ENV_FILE" ] && printf '  env perms   : %s\n' "$(stat -c %a "$ENV_FILE" 2>/dev/null || echo '?')"
+  echo "  baked ver.  : $(baked_version | sed 's/^$/<none>/')"
+  _ch=$(sed -n 's/^OPENCODE_CHANNEL=//p' "$EFF_ENV" 2>/dev/null | tail -n 1); [ -n "$_ch" ] || _ch=${OPENCODE_CHANNEL:-latest}
+  _rv=""; [ -f "$STATE_DIR/opencode-version.record" ] && _rv=$(cat "$STATE_DIR/opencode-version.record" 2>/dev/null)
+  echo "  opencode    : channel=$_ch recorded=${_rv:-<none>} (latest = newest GitHub release, checked every launch; pinned = shipped digest)"
+  if detect_engine; then
+    echo "  engine      : $ENGINE"
+    compose_cmd version >/dev/null 2>&1 && echo "  compose     : OK" || echo "  compose     : FAILED (see: $ENGINE compose version)"
+  else
+    echo "  engine      : NONE FOUND (doctor cannot continue)"
+  fi
+  if [ -f "$ENV_FILE" ]; then
+    echo "  anthropic auth: $(provider_auth_source anthropic ANTHROPIC_API_KEY sk-ant-REPLACE_ME) (env|sandbox|host|none)"
+    echo "  openrouter auth: $(provider_auth_source openrouter OPENROUTER_API_KEY sk-or-REPLACE_ME) (env|sandbox|host|none)"
+    if ! keys_ready; then
+      echo "               no usable credential — set it in $ENV_FILE, use /connect in the TUI, or configure host OpenCode"
+    fi
+  fi
+  if [ -n "${IMPORTED_HOST_AUTH:-}" ]; then
+    echo "  host auth   : imported to gateway from host OpenCode for: $IMPORTED_HOST_AUTH"
+  fi
+  echo "  gvisor      : $([ "$WITH_GVISOR" = 1 ] && echo requested || echo off) (needs runsc on host; see compose.gvisor.yml)"
+}
+
+# ---- dispatch ------------------------------------------------------------
+[ $# -ge 1 ] && case "$1" in --gvisor) WITH_GVISOR=1; shift;; esac
+# opengoose is the only command name now. Bare invocation (or args that
+# are not a management subcommand) = goose mode with args for opencode;
+# management subcommands dispatch normally. `run` is deliberately NOT a
+# management subcommand here: `opengoose run "..."` means opencode-run
+# in the current directory (dedicated-workspace run is `home`).
+case "$(basename -- "$0")" in
+  opengoose)
+    case "${1:-}" in
+      init|doctor|build|up|shell|verify|logs|down|purge|pin|version|help|-h|--help|goose|home|sessions|sessions-remap)
+        CMD=$1; shift ;;
+      *) CMD=goose ;;
+    esac ;;
+  *)
+    CMD=${1:-help}; shift || true ;;
+esac
+case "$CMD" in
+  -h|--help|help) usage ;;
+  goose)   cmd_goose "$@" ;;
+  sessions)
+    command -v python3 >/dev/null 2>&1 || { echo "$PROG: sessions needs python3" >&2; exit 1; }
+    python3 "$DATA_DIR/bin/opengoose-sessions.py" list \
+      --db "normal=$(host_home_dir '')/state/opencode/opencode.db" \
+      --db "goose=$(host_home_dir '-goose')/state/opencode/opencode.db" ;;
+  sessions-remap)
+    command -v python3 >/dev/null 2>&1 || { echo "$PROG: sessions-remap needs python3" >&2; exit 1; }
+    python3 "$DATA_DIR/bin/opengoose-sessions.py" remap "$@" \
+      --db "normal=$(host_home_dir '')/state/opencode/opencode.db" \
+      --db "goose=$(host_home_dir '-goose')/state/opencode/opencode.db" ;;
+  init)    cmd_init ;;
+  doctor)  cmd_doctor ;;
+  version) echo "$PROG $OPS_VERSION (data: $DATA_DIR) opencode: $(baked_version)" ;;
+  pin)
+    for img in $(sed -n 's/^[A-Z_]*IMAGE=//p' "$DATA_DIR/.env.example"); do
+      echo "# $img"
+      docker image inspect --format '{{index .RepoDigests 0}}' "$img" 2>/dev/null \
+        || podman image inspect --format '{{index .RepoDigests 0}}' "$img" 2>/dev/null \
+        || echo "  (not pulled locally; run build/up first)"
+    done ;;
+  build)
+    RESOLVE_LATEST=1; prepare; compose_cmd build opencode gateway ;;
+  up)
+    RESOLVE_LATEST=1; prepare; compose_cmd up -d --force-recreate gateway proxy ;;
+  run|home)
+    REQUIRE_KEY=1; USE_PTY=1; RESOLVE_LATEST=1; prepare
+    # Refresh sidecars so generated squid.conf (proxy chaining) and
+    # gateway env are current, not stale from a previous launch.
+    compose_cmd up -d --force-recreate gateway proxy >/dev/null
+    compose_cmd run --rm opencode "$@" ;;
+  shell)
+    RESOLVE_LATEST=1; prepare; compose_cmd run --rm --entrypoint /bin/sh opencode ;;
+  verify)
+    RESOLVE_LATEST=1; prepare
+    compose_cmd up -d --force-recreate gateway proxy
+    compose_cmd run --rm --entrypoint /opt/verify.sh opencode ;;
+  logs)
+    prepare; compose_cmd logs -f "${1:-gateway}" ;;
+  down)
+    if detect_engine; then
+      # down needs no secrets; seeded effective env tolerates a
+      # placeholder/absent key. Stop both stacks (normal and goose have
+      # separate Compose projects/volumes).
+      effective_env; sync_project
+      # Stop current-lineage and legacy-prefix stacks (pre-ghcr1 project
+      # names held the same subnets; leaving them up blocks new networks).
+      for _base in "$PROJ_BASE" "$PROG-$USER"; do
+        PROJ_BASE=$_base
+        for PROJ_SUFFIX in "" "-goose"; do compose_cmd down >/dev/null 2>&1 || true; done
+      done
+      echo "$PROG: stopped."
+    else echo "$PROG: no engine; nothing to stop." >&2; fi ;;
+  purge)
+    printf 'Stop services and delete legacy session-state VOLUMES (normal + goose)? Host-backed state/config/cache under your state dir is KEPT. [y/N] ' "$PROG"
+    read -r ans || ans=""; case "$ans" in y|Y|yes|YES)
+      prepare
+      for _base in "$PROJ_BASE" "$PROG-$USER"; do
+        PROJ_BASE=$_base
+        for PROJ_SUFFIX in "" "-goose"; do compose_cmd down -v >/dev/null 2>&1 || true; done
+      done ;;
+      *) echo "aborted.";; esac ;;
+  *) echo "$PROG: unknown command '$CMD'" >&2; usage >&2; exit 2 ;;
+esac

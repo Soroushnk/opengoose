@@ -1,0 +1,25 @@
+#!/usr/bin/make -f
+# The OpenCode release version used by the pinned base image lives in
+# opencode-version.txt and is baked into /usr/share/opengoose/VERSION so
+# the wrapper can tag/pin the image build without per-user configuration.
+# The Debian package version itself (debian/changelog) versions the
+# SANDBOX, not OpenCode.
+OPENCODE_VERSION := $(shell cat opencode-version.txt)
+
+# Data-only package: --buildsystem=none is essential, otherwise dh
+# discovers the top-level Makefile, runs `make clean` as its clean step,
+# and our Makefile's `clean` (which calls `dh clean`) recurses forever.
+%:
+	dh $@ --buildsystem=none
+
+# Runtime state (.opengoose/home/** in a checkout, owned by the
+# container uid) makes dh_clean's find exit non-zero on lock files.
+# Build artifacts we care about are removed explicitly by `make clean`;
+# tolerate find failures here.
+override_dh_clean:
+	-dh_clean
+
+override_dh_install:
+	dh_install
+	install -d debian/opengoose/usr/share/opengoose
+	printf '%s\n' '$(OPENCODE_VERSION)' > debian/opengoose/usr/share/opengoose/VERSION

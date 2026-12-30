@@ -1,0 +1,102 @@
+{
+  // Managed system config: mounted READ-ONLY at /etc/opencode/opencode.jsonc.
+  // Highest precedence (https://opencode.ai/docs/config/): system policies
+  // are evaluated after project/global ones, so a repository cannot
+  // re-enable what is denied here. Written for stable OpenCode V2
+  // (2.5.1+, latest release channel or pinned digest — see bin/opengoose
+  // OPENCODE_CHANNEL). Re-validate with `make verify` after version bumps.
+  "$schema": "https://opencode.ai/config.json",
+  "share": "disabled",
+  "update": "disable",
+
+  // Stop built-in local provider discovery from probing localhost ports.
+  "plugins": [
+    "-opencode.provider.ollama",
+    "-opencode.provider.lmstudio",
+    "-opencode.provider.vllm"
+  ],
+
+  // No apiKey is set in either block, deliberately: the agent's env
+  // carries dummy sentinels (see docker-compose.yml) so the providers
+  // are active, and the gateway in injection mode strips whatever the
+  // client sends and injects the real key itself. Setting apiKey here
+  // would override a credential saved inside OpenCode via /connect,
+  // breaking passthrough mode (verified on betas). Precedence in the
+  // agent: saved auth (/connect, persisted on host) > env sentinel.
+  "providers": {
+    "anthropic": {
+      "settings": {
+        "baseURL": "http://gateway:4000"
+      }
+    },
+    "openrouter": {
+      "settings": {
+        "baseURL": "http://gateway:4000/or"
+      }
+    }
+  },
+
+  // Hard-deny layer (https://opencode.ai/docs/policies/). Policies only
+  // ever tighten; system statements outrank project/global ones.
+  // plugin.use is denied wholesale (verified on 2.5.1: built-in provider
+  // runtimes still load; only user plugins are blocked) — plugin
+  // *injection* is additionally stopped structurally by the .opencode
+  // shadow mount and by the wrapper skipping plugin/skill dirs when it
+  // imports the host OpenCode config into the sandbox global config dir.
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "anthropic", "effect": "allow" },
+    { "action": "provider.use", "resource": "openrouter", "effect": "allow" },
+    { "action": "integration.connect", "resource": "*", "effect": "deny" },
+    { "action": "integration.use", "resource": "*", "effect": "deny" },
+    { "action": "integration.use", "resource": "anthropic", "effect": "allow" },
+    { "action": "integration.use", "resource": "openrouter", "effect": "allow" },
+    { "action": "mcp.use", "resource": "*", "effect": "deny" },
+    { "action": "skill.use", "resource": "*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "*", "effect": "deny" },
+    { "action": "websearch.use", "resource": "*", "effect": "deny" },
+    { "action": "experimental.server.pair", "resource": "*", "effect": "deny" },
+    { "action": "tool.use", "resource": "webfetch:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "websearch:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*.env", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*.env.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*.env.example", "effect": "allow" },
+    { "action": "tool.use", "resource": "edit:*.env", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*.env.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*.env.example", "effect": "allow" },
+    { "action": "tool.use", "resource": "read:*/.ssh/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:sudo *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:ssh *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:scp *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:nc *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:ncat *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:socat *", "effect": "deny" }
+  ],
+
+  // Ordered tool rules; LAST match wins. Defence-in-depth only: with
+  // shell allowed, e.g. `cat .env` via shell bypasses read-tool denies.
+  // The container + network boundary is the real enforcement; keep real
+  // secrets OUT of the workspace. external_directory is checked before
+  // read/edit rules: managed config dir (/etc/opencode/*) is allowed
+  // silently, everything else outside the project is denied.
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "ask" },
+    { "action": "read", "resource": "*", "effect": "allow" },
+    { "action": "glob", "resource": "*", "effect": "allow" },
+    { "action": "grep", "resource": "*", "effect": "allow" },
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "question", "resource": "*", "effect": "allow" },
+    { "action": "subagent", "resource": "*", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "allow" },
+    { "action": "external_directory", "resource": "/etc/opencode/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "*", "effect": "deny" },
+    { "action": "webfetch", "resource": "*", "effect": "deny" },
+    { "action": "websearch", "resource": "*", "effect": "deny" },
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" },
+    { "action": "read", "resource": "*.env.example", "effect": "allow" }
+  ],
+
+  "instructions": ["/etc/opencode/AGENTS.md"]
+}

@@ -1,0 +1,252 @@
+# Hardened OpenCode sandbox. See README.md for the threat model.
+#
+# Topology (split networks: proxy and gateway cannot reach each other,
+# and neither can reach the agent container except on its own leg):
+#
+#   opencode --gwnet--> gateway --egress--> api.anthropic.com  [real key here]
+#   opencode --proxynet-> proxy  --egress--> allowlisted CONNECT hosts only
+#
+# Both agent networks are `internal: true`: no NAT, no default route,
+# no external DNS. A compromised agent has no route out except through
+# the two supervised services.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-hard: &hard
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: *logging
+  pids_limit: 512
+
+networks:
+  gwnet:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${SANDBOX_GW_SUBNET:-172.28.0.0/24}"
+  proxynet:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${SANDBOX_PROXY_SUBNET:-172.29.0.0/24}"
+  egress: {}
+
+services:
+  opencode:
+    build:
+      context: "${OPS_BUILD_CONTEXT:-.}"
+      dockerfile: images/opencode/Dockerfile
+      # Host network for RUN steps so apk/curl can reach a proxy bound
+      # to the builder's loopback (127.0.0.1:<port>) via the proxy args.
+      network: host
+      pull: true
+      args:
+        OPENCODE_VERSION: "${OPENCODE_VERSION:?set OPENCODE_VERSION (see .env.example / make init)}"
+        BASE_IMAGE: "${BASE_IMAGE:-}"
+        # Build-time package fetches (apk/apt/curl) go through the same
+        # upstream proxy as LLM traffic when configured (the wrapper
+        # exports UPSTREAM_PROXY as HTTP(S)_PROXY for build subprocesses;
+        # a proxy already in your shell env works too).
+        HTTP_PROXY: "${HTTP_PROXY:-}"
+        HTTPS_PROXY: "${HTTPS_PROXY:-}"
+        http_proxy: "${http_proxy:-}"
+        https_proxy: "${https_proxy:-}"
+        NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1}"
+        no_proxy: "${no_proxy:-localhost,127.0.0.1}"
+    image: opengoose:${OPENCODE_VERSION:-latest}
+    <<: *hard
+    # Default sandbox uid; `opengoose` overrides with the host uid:gid so
+    # files in your mounted project stay owned by you (see bin/opengoose).
+    user: "${OPS_USER:-10001:10001}"
+    read_only: true
+    stdin_open: true
+    tty: true
+    mem_limit: 4g
+    cpus: "2"
+    # Workspace is mounted at its HOST PATH (see volumes below), not /work:
+    # opencode keys project identity/sessions by directory path, so /work
+    # collides across projects and hides the real location from the agent.
+    working_dir: "${OPS_WORKSPACE}"
+    networks: [gwnet, proxynet]
+    # No DNS server on 127.0.0.1 in this container: external resolution
+    # fails closed (Docker's embedded DNS would otherwise forward queries
+    # upstream even on an internal network = DNS exfiltration channel).
+    # `gateway`/`proxy` still resolve via extra_hosts (/etc/hosts).
+    dns: ["127.0.0.1"]
+    extra_hosts:
+      - "gateway:${SANDBOX_GATEWAY_IP:-172.28.0.10}"
+      - "proxy:${SANDBOX_PROXY_IP:-172.29.0.11}"
+    environment:
+      # TERM is passed through from your terminal (wrapper exports
+      # OPS_TERM from $TERM). The official GHCR beta's OpenTUI handles
+      # Kitty-protocol keys (Enter/paste) correctly — verified — unlike
+      # the npm August beta we used before, which dropped CSI-u Enter
+      # and wedged on bracketed paste. Fallback if TERM is unset:
+      # xterm-256color. Override with OPS_TERM=...
+      TERM: "${OPS_TERM:-xterm-256color}"
+      HOME: /home/agent
+      XDG_CACHE_HOME: /home/agent/.cache
+      # State+data on the volume at /home/agent/state (NOT nested under
+      # ~/.local/share/opencode: Docker creates nested mountpoint parents
+      # as root, which then blocks uid 10001 from mkdir ~/.local/state).
+      XDG_STATE_HOME: /home/agent/state
+      XDG_DATA_HOME: /home/agent/state
+      # Dummy credentials. The gateway strips them and injects the real
+      # keys from its own env (injection mode), or passes through a
+      # credential saved via /connect in the TUI (passthrough mode).
+      ANTHROPIC_API_KEY: sk-sandbox-not-a-real-key
+      OPENROUTER_API_KEY: sk-or-sandbox-not-a-real-key
+      HTTP_PROXY: http://proxy:3128
+      HTTPS_PROXY: http://proxy:3128
+      http_proxy: http://proxy:3128
+      https_proxy: http://proxy:3128
+      # LLM (gateway), the sandbox proxy itself, and all local stuff
+      # (localhost services, mills like ollama/db on loopback, local MCP
+      # transports) bypass the egress proxy entirely. Both cases are set
+      # because tools disagree on which they read. The gateway leg uses
+      # UPSTREAM_PROXY in the *gateway* container, never here.
+      NO_PROXY: gateway,proxy,localhost,127.0.0.1,::1
+      no_proxy: gateway,proxy,localhost,127.0.0.1,::1
+      GIT_TERMINAL_PROMPT: "0"
+    tmpfs:
+      # exec is EXPLICITLY enabled on /tmp and $HOME: Docker mounts tmpfs
+      # noexec by default, and OpenCode's TUI (OpenTUI) extracts a native
+      # .so into /tmp and mmap()s it PROT_EXEC — with noexec the TUI dies
+      # with "Failed to initialize OpenTUI render library". Toolchains
+      # also exec build artifacts from $HOME. This grants no new
+      # capability: the workspace bind mount is already exec.
+      - /tmp:size=256m,mode=1777,nosuid,nodev,exec
+      - /home/agent:size=512m,mode=0777,nosuid,nodev,exec
+      # <.opencode> shadow: an EMPTY tmpfs over the workspace's own
+      # .opencode dir. A cloned repo's plugins/agents/skills/config in
+      # .opencode/ are therefore invisible at startup (injection blocked),
+      # while opencode's own startup writes (.opencode/.gitignore) work.
+      # A read-only bind mount here CRASHES opencode (writeFile EACCES) —
+      # verified empirically. Tmpfs is ephemeral: anything the agent writes
+      # here dies with the container, and it already has shell in-sandbox.
+      - "${OPS_WORKSPACE}/.opencode:size=16m,mode=0777,nosuid,nodev"
+    volumes:
+      # Mounted at the identical host path inside the container. The
+      # wrapper always exports an absolute OPS_WORKSPACE; manual compose
+      # users must do the same (OPS_WORKSPACE=$PWD/workspace docker compose ...).
+      - "${OPS_WORKSPACE}:${OPS_WORKSPACE}"
+      # Managed system config: highest precedence, read-only mount.
+      - "${OPS_POLICY:-./policy/opencode.jsonc}:/etc/opencode/opencode.jsonc:ro"
+      - "${OPS_AGENTS:-./policy/AGENTS.md}:/etc/opencode/AGENTS.md:ro"
+      # (No .opencode bind mount: see the tmpfs shadow above.)
+      # Host-backed persistence (wrapper exports these absolute paths and
+      # creates the dirs): sessions/DB+auth, global config, and cache all
+      # live on the HOST under ~/.local/state/opengoose/home/<mode>/,
+      # surviving container removal and `down`. The wrapper seeds the config
+      # dir once from host ~/.config/opencode (unless disabled). Contains
+      # prompts + code + saved credentials (passthrough mode): treat as
+      # sensitive.
+      - "${OPS_STATE_HOST}:/home/agent/state"
+      - "${OPS_CONFIG_HOST}:/home/agent/.config/opencode"
+      - "${OPS_CACHE_HOST}:/home/agent/.cache/opencode"
+    depends_on:
+      gateway:
+        condition: service_healthy
+      proxy:
+        # Healthy (listening), not just started: squid's entrypoint
+        # generates a snakeoil cert before listening, and racing it
+        # makes egress probes/flaky first fetches fail.
+        condition: service_healthy
+
+  gateway:
+    # Tiny stdlib-only Go reverse proxy (gateway/main.go): strips client
+    # credentials, injects the real key, and forwards upstream — direct,
+    # or via CONNECT through UPSTREAM_PROXY when set (nginx OSS cannot
+    # do upstream CONNECT). Image is built locally; no registry pull.
+    build:
+      context: "${OPS_BUILD_CONTEXT:-.}"
+      dockerfile: gateway/Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: "${HTTP_PROXY:-}"
+        HTTPS_PROXY: "${HTTPS_PROXY:-}"
+        http_proxy: "${http_proxy:-}"
+        https_proxy: "${https_proxy:-}"
+        NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1}"
+        no_proxy: "${no_proxy:-localhost,127.0.0.1}"
+    image: opengoose-gateway:local
+    <<: *hard
+    user: "10001:10001"
+    read_only: true
+    mem_limit: 256m
+    cpus: "1"
+    restart: unless-stopped
+    networks:
+      gwnet:
+        ipv4_address: "${SANDBOX_GATEWAY_IP:-172.28.0.10}"
+      egress: {}
+    extra_hosts:
+      # Lets UPSTREAM_PROXY=http://host.docker.internal:<port> reach a
+      # proxy running on the host (Docker >=20.10 / Podman host-gateway).
+      - "host.docker.internal:host-gateway"
+    environment:
+      # The ONLY place the real keys exist. Placeholders mean passthrough
+      # mode for that provider (credential set in the TUI via /connect).
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-sk-ant-REPLACE_ME}"
+      ANTHROPIC_UPSTREAM: "${ANTHROPIC_UPSTREAM:-https://api.anthropic.com}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-sk-or-REPLACE_ME}"
+      OPENROUTER_UPSTREAM: "${OPENROUTER_UPSTREAM:-https://openrouter.ai/api/v1}"
+      # Optional host/LAN forward proxy for the LLM leg ONLY (gateway ->
+      # provider). The agent container never sees this. Empty = direct.
+      UPSTREAM_PROXY: "${UPSTREAM_PROXY:-}"
+      HTTPS_PROXY: "${UPSTREAM_PROXY:-}"
+      https_proxy: "${UPSTREAM_PROXY:-}"
+      HTTP_PROXY: "${UPSTREAM_PROXY:-}"
+      http_proxy: "${UPSTREAM_PROXY:-}"
+      NO_PROXY: "localhost,127.0.0.1"
+      no_proxy: "localhost,127.0.0.1"
+    tmpfs:
+      - /tmp:size=16m,mode=1777,nosuid,nodev
+    healthcheck:
+      test: ["CMD", "/gateway", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  proxy:
+    image: "${SQUID_IMAGE:?set SQUID_IMAGE (pin by @sha256 digest)}"
+    # Deliberately NOT read_only and NOT under <<: *hard: ubuntu/squid's
+    # entrypoint starts as root, chowns its log/run dirs and drops to the
+    # `proxy` user, which needs SETUID/SETGID. It has no route to the
+    # gateway network and can only CONNECT to allowlisted hosts.
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    pids_limit: 256
+    mem_limit: 512m
+    cpus: "1"
+    restart: unless-stopped
+    networks:
+      proxynet:
+        ipv4_address: "${SANDBOX_PROXY_IP:-172.29.0.11}"
+      egress: {}
+    extra_hosts:
+      # For UPSTREAM_PROXY=http://host.docker.internal:<port> chaining
+      # (wrapper appends a cache_peer parent to the effective squid.conf).
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - "${OPS_SQUID_CONF:-./proxy/squid.conf}:/etc/squid/squid.conf:ro"
+    tmpfs:
+      # uid/gid 13 = `proxy` in the ubuntu/squid image: squid drops to
+      # that user and must own its log/cache/run dirs.
+      - /var/log/squid:size=16m,uid=13,gid=13,mode=0755,nosuid,nodev
+      - /var/cache/squid:size=64m,uid=13,gid=13,mode=0755,nosuid,nodev
+      - /var/run/squid:size=1m,uid=13,gid=13,mode=0755,nosuid,nodev
+    healthcheck:
+      # bash explicitly: image /bin/sh is dash, which lacks /dev/tcp.
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128'"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s

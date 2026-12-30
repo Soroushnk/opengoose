@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  configure)
+    # Deliberately minimal: do NOT start services, pull images, touch
+    # /etc/opencode (the host's own OpenCode config stays untouched),
+    # or add users to the docker group (root-equivalent — admin call).
+    mkdir -p /etc/opengoose
+    chmod 0755 /etc/opengoose
+    echo "opengoose installed."
+    echo "Next steps (per user):"
+    echo "  opengoose init     # creates ~/.local/state/opengoose/.env (0600)"
+    echo "  \$EDITOR ~/.local/state/opengoose/.env   # set ANTHROPIC_API_KEY and/or OPENROUTER_API_KEY"
+    echo "  opengoose doctor && opengoose verify"
+    echo "  opengoose home     # TUI in ~/opengoose-workspace"
+    echo "Requires a container engine: docker.io + docker-compose, or rootless podman + podman-compose."
+    ;;
+  abort-upgrade|abort-remove|abort-deconfigure)
+    ;;
+  *)
+    echo "postinst called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+#DEBHELPER#
+
+exit 0

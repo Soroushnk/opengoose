@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+      - name: Install lint/package tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck debhelper dpkg-dev lintian
+      - name: Unit and syntax tests
+        run: make test
+      - name: Shellcheck errors
+        run: shellcheck -S error bin/opengoose images/opencode/entrypoint.sh images/opencode/verify.sh
+      - name: Validate compose file
+        env:
+          OPS_WORKSPACE: ${{ github.workspace }}/workspace
+          OPS_STATE_HOST: ${{ github.workspace }}/.opengoose/home/normal/state
+          OPS_CONFIG_HOST: ${{ github.workspace }}/.opengoose/home/normal/config
+          OPS_CACHE_HOST: ${{ github.workspace }}/.opengoose/home/normal/cache
+          OPS_POLICY: ${{ github.workspace }}/policy/opencode.jsonc
+          OPS_AGENTS: ${{ github.workspace }}/policy/AGENTS.md
+          OPS_SQUID_CONF: ${{ github.workspace }}/proxy/squid.conf
+        run: docker compose --env-file .env.example config -q
+      - name: Build and lint Debian package
+        run: |
+          dpkg-buildpackage -us -uc -b
+          lintian --fail-on error ../opengoose_*_all.deb

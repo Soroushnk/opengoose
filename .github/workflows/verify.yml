@@ -1,0 +1,27 @@
+name: Sandbox verify (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+      - name: Unit tests
+        run: make test
+      - name: Run in-container security probes
+        run: make verify
+      - name: Show failure logs
+        if: failure()
+        run: |
+          ./bin/opengoose logs proxy || true
+          ./bin/opengoose logs gateway || true

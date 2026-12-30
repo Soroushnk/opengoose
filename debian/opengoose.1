@@ -1,0 +1,146 @@
+.TH OPENGOOSE 1 "December 2026" "opengoose 1.6.1" "User Commands"
+.SH NAME
+opengoose \- run OpenCode in a hardened container sandbox
+.SH SYNOPSIS
+.B opengoose
+.RI [ --gvisor ]
+.I command
+.RI [ args... ]
+.PP
+.B opengoose
+.RI [ opencode-args... ]
+.PP
+Bare
+.B opengoose
+(and
+.BI "opengoose goose" )
+mounts the current directory as the workspace at its host path (refusing /,
+system directories, $HOME, and sensitive trees such as ~/.ssh) and runs as
+your host uid inside the container so files stay owned by you. Management
+subcommands and the dedicated-workspace command
+.B home
+are described below.
+.SH DESCRIPTION
+.B opengoose
+runs the OpenCode AI coding agent inside a locked-down Docker or Podman
+sandbox: the real provider API key exists only in a separate gateway
+container, the agent container has no default route, no external DNS, and no
+egress except a CONNECT-only allowlist proxy. OpenCode's managed system
+configuration is mounted read-only and carries the V2 hard-deny policies and
+ordered permissions that project configuration cannot override.
+.PP
+Installing the Debian package starts no service and does not modify the
+host's own OpenCode configuration. Per-user state lives under
+~/.local/state/opengoose/; the default dedicated workspace is
+~/opengoose-workspace.
+.SH COMMANDS
+.TP
+.B init
+Create per-user state, including a mode-0600 .env file. Edit it to set a
+dedicated, spend-limited ANTHROPIC_API_KEY and/or OPENROUTER_API_KEY (or use
+/connect inside the TUI).
+.TP
+.B doctor
+Check container engine, Compose, configuration, policy, and key status
+without printing secret values.
+.TP
+.B build
+Build the OpenCode agent and gateway images.
+.TP
+.B up
+Start the gateway and egress-proxy containers in the background.
+.TP
+.B home
+Run OpenCode in the dedicated workspace (~/opengoose-workspace). Extra
+arguments override the container command (for non-interactive mode use:
+\fBopengoose home opencode run "..."\fR).
+.TP
+.B goose
+Mount the current directory at its host path (see above). Bare
+.B opengoose
+with no management subcommand does this, passing any arguments to OpenCode
+(e.g. \fBopengoose run "..."\fR runs OpenCode's run subcommand here).
+.TP
+.B shell
+Open a debugging shell in a throwaway sandbox container.
+.TP
+.B verify
+Run the in-container security probes (/opt/verify.sh).
+.TP
+.B logs [service]
+Tail gateway (default), proxy, or opencode logs.
+.TP
+.B sessions
+List saved sessions by directory from both modes' host-backed databases.
+.TP
+.B sessions-remap \fIpath\fR
+Re-file legacy /work sessions under the given absolute path in both
+databases, with backups first.
+.TP
+.B down
+Stop the core stack sidecars (workspace and sessions are kept).
+.TP
+.B purge
+Stop everything and delete legacy session-state volumes (asks first).
+Host-backed state under ~/.local/state/opengoose/ is kept.
+.TP
+.B pin
+Print the pulled egress-proxy image digest for pinning updates.
+.TP
+.B version
+Print the wrapper version and baked OpenCode version.
+.SH OPTIONS
+.TP
+.B --gvisor
+Run the agent container under gVisor/runsc (requires gVisor on the host).
+.SH ENVIRONMENT
+.TP
+.I OPS_ENGINE=docker|podman
+Container engine to use (default: auto-detect).
+.TP
+.I OPS_STATE_DIR, OPS_WORKSPACE, OPS_POLICY, OPS_HOST_HOME
+Override the state directory, host workspace, managed policy file, or
+host-backed state/config/cache base.
+.TP
+.I OPS_USER=uid:gid
+Container user (default 10001:10001; goose mode defaults to your host id).
+.TP
+.I OPS_IMPORT_HOST_CONFIG=0
+Disable the one-time import of the user's existing OpenCode config
+(~/.config/opencode) into the sandbox config directory. Host OpenCode
+auth.json API keys are still offered to the gateway when no .env or TUI
+credential overrides them.
+.TP
+.I OPENCODE_CHANNEL=latest|pinned
+Resolve the newest OpenCode GitHub release on every launch (default) and
+pull/rebuild the agent image when it changes, or use the digest pinned in
+the Dockerfile. OPENCODE_BASE_IMAGE overrides verbatim.
+.TP
+.I UPSTREAM_PROXY
+Optional forward proxy URL for the gateway/provider leg and the egress
+proxy's parent chain (see README).
+.SH FILES
+.TP
+.I /usr/share/opengoose/
+Sandbox data tree (Compose files, policy, gateway and proxy configs).
+.TP
+.I /etc/opengoose/defaults.conf
+Administrator defaults (dpkg conffile; never put secrets here).
+.TP
+.I /etc/opengoose/opencode.jsonc
+Optional administrator-wide managed policy override (mounts read-only).
+.TP
+.I ~/.local/state/opengoose/.env
+Per-user secrets (mode 0600). Keys are handed only to the gateway container
+when injected.
+.TP
+.I ~/.local/state/opengoose/opencode.jsonc
+Per-user managed-policy override seeded from the shipped policy; unmodified
+copies refresh on upgrade, edited copies are preserved.
+.SH SEE ALSO
+.BR docker (1),
+.BR podman (1),
+.BR docker-compose (1)
+.PP
+/usr/share/doc/opengoose/README.md.gz contains the full threat model,
+customization points, and honest limitations.

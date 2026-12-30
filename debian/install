@@ -1,0 +1,14 @@
+docker-compose.yml usr/share/opengoose
+compose.gvisor.yml usr/share/opengoose
+opencode-version.txt usr/share/opengoose
+.env.example usr/share/opengoose
+gateway/Dockerfile usr/share/opengoose/gateway
+gateway/go.mod usr/share/opengoose/gateway
+gateway/main.go usr/share/opengoose/gateway
+proxy usr/share/opengoose
+policy usr/share/opengoose
+images usr/share/opengoose
+bin/opengoose usr/bin
+bin/opengoose-pty.py usr/share/opengoose/bin
+bin/opengoose-sessions.py usr/share/opengoose/bin
+etc/opengoose/defaults.conf etc/opengoose

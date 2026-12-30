@@ -1,0 +1,329 @@
+opengoose (1.6.1-1) unstable; urgency=medium
+
+  * Public-release hygiene and correctness fixes:
+    - Refresh unmodified per-user managed-policy copies on upgrade; migrate
+      legacy pre-1.6 auto-seeded beta policies (backup kept) so the V2
+      policies/permissions layers actually apply after upgrading.
+    - Rewrite README, manpage and agent instructions for the 1.6 V2 policy,
+      host-backed state, OpenRouter support and current GHCR image flow; fix
+      stale package metadata and postinst next-step commands.
+    - Report Anthropic and OpenRouter key status separately; allow
+      OpenRouter-only gateway config; remove the stale npm version fallback;
+      support OPENCODE_BASE_IMAGE from .env.
+    - Chain squid through admin-defaults UPSTREAM_PROXY too; chmod the
+      rendered squid.conf 0600; keep state roots/mode parents 0700 around the
+      bind-mounted leaf dirs.
+    - Gateway: preserve the upstream Host header with custom ports, add
+      graceful shutdown, and add Go unit tests; add Python unit tests, CI,
+      SECURITY.md, CONTRIBUTING.md and gitignore runtime .opencode/ artifacts.
+    - Add a restart policy to the gateway sidecar; drop the contradictory
+      OPENCODE_DISABLE_FREE_MODELS env setting with the free default model.
+    - Check the newest OpenCode GitHub release on every launch, pull/rebuild
+      the agent image automatically when it changes, and fall back cleanly
+      offline or on failure to the newest locally built image.
+    - Let OpenCode pick model/provider from its own config or TUI: drop the
+      forced OPENCODE_MODEL default/policy override, seed the sandbox config
+      once from host ~/.config/opencode, and import host OpenCode auth.json API
+      keys for gateway injection when .env/TUI credentials are absent.
+
+ -- Soroushnk <86857255+Soroushnk@users.noreply.github.com>  Wed, 30 Dec 2026 12:00:00 +0000
+
+opengoose (1.6.0-1) unstable; urgency=medium
+
+  * Track the newest OpenCode release by default: OPENCODE_CHANNEL
+    (default "latest") resolves the newest GitHub release tag (cached
+    24h), pulls ghcr.io/anomalyco/opencode:<version> (hourly throttle),
+    and rebuilds the agent image automatically when the digest
+    changes. "pinned" uses the digest shipped in the Dockerfile
+    (2.5.1); OPENCODE_BASE_IMAGE overrides verbatim. NOTE: GHCR
+    `:latest` still points at V1 (1.19.6), so "latest" here means the
+    newest release tag (2.5.1), not the :latest tag.
+  * Base image moved to stable V2 (2.5.1) and the full V2 managed
+    policy is restored (permissions, policies incl. plugin.use deny,
+    providers settings routing, update: disable) — all verified on
+    2.5.1 including April-DB forward migration. The legacy global
+    config seeding is removed (existing seeded files are tolerated
+    by the stable loader; delete or keep freely).
+  * Default model is now openrouter/meta/muse-ember-1.1:free, with
+    migration of the previous shipped defaults in existing .env files.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 16:00:00 +0000
+opengoose (1.5.4-1) unstable; urgency=medium
+
+  * Dev runtimes in the agent image: python3+pip, nodejs+npm, and
+    build-base (gcc/g++/make) layered onto the official GHCR image
+    via apk through the configured upstream proxy, so the agent can
+    actually run/test Python and Node projects (the official image
+    ships none). PyPI (pypi.org, files.pythonhosted.org) added to the
+    squid allowlist so pip installs work at runtime (verified); the
+    agent instructions (policy/AGENTS.md) now state the accurate
+    tool inventory and persistence model. Docker/podman/kubectl/ssh
+    remain deliberately absent (socket/credential access would defeat
+    the sandbox).
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 15:00:00 +0000
+opengoose (1.5.3-1) unstable; urgency=medium
+
+  * Provision a default global config (home/<mode>/config/opencode.jsonc,
+    created on first launch if absent, never overwritten) carrying
+    legacy-spelling tool rules: external_directory allow for
+    /etc/opencode/* (no more permission prompts for the managed
+    config), ask for other external dirs, deny .env reads. Verified
+    on the pinned GHCR beta: V2 "permissions" in managed config breaks
+    session creation and is rejected in global config, while legacy
+    rules in global config load correctly (debug agent) and leave
+    run-mode session creation intact.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 14:00:00 +0000
+opengoose (1.5.2-1) unstable; urgency=medium
+
+  * Add `opengoose sessions` (list sessions by directory in both
+    modes' host DBs) and `opengoose sessions-remap <path>`: sessions
+    created before the host-path mount change are filed under
+    directory=/work, so the TUI picker doesn't surface them for the
+    real project directory. Remap rewrites those rows to the given
+    absolute path (timestamped DB backup first, confirmation prompt,
+    --yes to skip) in both mode DBs.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 13:00:00 +0000
+opengoose (1.5.1-1) unstable; urgency=medium
+
+  * Workspace mounted at its host path inside the container (see
+    1.4.2 entry below for rationale).
+  * Selection copy in the TUI: the pinned beta never emits OSC52 for
+    mouse/keyboard selection (verified with screen-accurate drags
+    under full kitty negotiation). The pty bridge now reconstructs
+    the screen, tracks SGR mouse drags, and on release copies the
+    selected text to the host clipboard (wl-copy/xclip/xsel when
+    present, else OSC52 to the terminal). Paste into the TUI already
+    worked via bracketed paste passthrough.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 12:30:00 +0000
+opengoose (1.5.0-1) unstable; urgency=medium
+
+  * Host-backed persistence: session state/DB+auth, global config,
+    and cache are bind-mounted from host directories
+    (~/.local/state/opengoose/home/<mode>/{state,config,cache} for the
+    .deb, .opengoose/home/<mode>/ in a checkout; override base with
+    OPS_HOST_HOME) instead of a Docker volume + ephemeral tmpfs, so
+    sessions and in-TUI configuration survive container removal,
+    `down`, and project-prefix changes. Separate subtrees for normal
+    (uid 10001) and goose (host uid) modes. One-time automatic
+    migration copies existing state from legacy volumes on first
+    launch. `purge` now only removes legacy volumes; host dirs are
+    kept by design.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 11:00:00 +0000
+opengoose (1.4.2-1) unstable; urgency=medium
+
+  * Workspace is now mounted at its host path inside the container
+    instead of /work (working_dir, bind mount, and the .opencode
+    tmpfs shadow all follow OPS_WORKSPACE). /work collided across
+    projects because opencode keys project identity/sessions by
+    directory path, and it hid the real location from the agent
+    (spurious external-directory prompts for host paths the user
+    referenced). Manual compose use now requires an absolute
+    OPS_WORKSPACE (the wrapper always exports one). Existing /work
+    sessions remain in the state volume under the old project key.
+  * Documented clipboard limitation of the pinned beta: selection
+    copy emits no OSC52 under any tested condition (mouse drags,
+    keyboard selection, Ctrl+Shift+C, full kitty negotiation);
+    bracketed paste into the TUI works. Use terminal-native selection
+    copy (e.g. kitty Shift+drag / copy-on-select).
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 10:00:00 +0000
+opengoose (1.4.1-1) unstable; urgency=medium
+
+  * Self-heal stale per-user .env values on launch/init: the old
+    default model (claude-sonnet-5-5, absent from the pinned GHCR
+    beta catalog) is rewritten to claude-sonnet-4-5-20250929 and the
+    stale npm-beta OPENCODE_VERSION line is removed (exact matches
+    only). Doctor now hints to set UPSTREAM_PROXY when running direct.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 09:00:00 +0000
+opengoose (1.4.0-1) unstable; urgency=medium
+
+  * OpenRouter now works: route /or/* through the gateway to
+    OPENROUTER_UPSTREAM (default https://openrouter.ai/api/v1) with
+    the same injection/passthrough credential logic as Anthropic
+    (OPENROUTER_API_KEY in the gateway env, or a credential saved via
+    /connect in the TUI). enabled_providers gains "openrouter" and the
+    managed legacy provider block gains its gateway baseURL — this
+    also sidesteps Cloudflare bot-policy 403s that direct Bun/Alpine
+    clients hit from some exits (verified: gateway Go client gets
+    OpenRouter's own auth-layer responses). openrouter.ai is
+    deliberately not added to the squid allowlist (gateway-only).
+    Diagnosis was via squid access log: TCP_DENIED/403 CONNECT
+    openrouter.ai:443 before the fix.
+  * `opengoose build` now builds the gateway image too; gateway apt
+    step retries on transient proxy failures.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 08:00:00 +0000
+opengoose (1.3.2-1) unstable; urgency=medium
+
+  * Self-heal stale networks on launch: prepare() removes orphaned
+    previous-lineage networks (opengoose-<user>* not in the current
+    ghcr1 lineage, zero attached containers) that squat on the static
+    subnets and otherwise fail launches with cryptic "Pool overlaps"
+    daemon errors; launches also warn when a previous-lineage stack
+    is still running (stop it with `opengoose down`, which now stops
+    legacy-prefix stacks too).
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 07:00:00 +0000
+opengoose (1.3.1-1) unstable; urgency=medium
+
+  * Fix dead Enter in the TUI on real terminals: the pinned beta's
+    parser only accepts Kitty-sequence Enter (CSI 13;1u) under
+    TERM=*kitty*, but it never negotiates Kitty mode with the
+    terminal, so real terminals send CR which is dropped (paste worked
+    in a dumb-pty harness because we injected CSI-u directly). Add
+    bin/opengoose-pty.py: interactive launches go through a pty bridge
+    translating bare CR to CSI 13;1u (escape/paste traffic untouched,
+    unit-tested) with container TERM forced to xterm-kitty. Verified
+    end-to-end through the wrapper (type/paste/CR-submit) on fresh
+    volumes.
+  * Compose projects renamed to the ghcr1 lineage
+    (opengoose-ghcr1-<user>), giving fresh state volumes automatically
+    on upgrade from npm-beta builds whose DB schema crashes this
+    build; `down`/`purge` also stop legacy-prefix stacks. Old volumes
+    are orphaned (remove with `docker volume rm` if desired).
+  * Egress proxy chains through UPSTREAM_PROXY when set (generated
+    squid cache_peer parent; sidecars force-recreated per launch so
+    generated config is never stale). Fix proxy healthcheck (bash
+    /dev/tcp; dash lacks it) and gate the agent on proxy health.
+    Verify's chained-egress probe is now a warning (host-proxy
+    dependent), with the deterministic ACL deny remaining a hard fail.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 06:00:00 +0000
+opengoose (1.3.0-1) unstable; urgency=medium
+
+  * BREAKING: base image is now OpenCode's own official GHCR image
+    (ghcr.io/anomalyco/opencode, beta tag pinned by digest =
+    0.0.0-beta-202604192340) instead of the npm-installed August beta.
+    The npm beta's TUI dropped Kitty Enter sequences and wedged on
+    bracketed paste (verified); the official image handles both
+    natively (verified in a pty harness), and TERM is now passed
+    through from the host terminal again. Layered additions on the
+    Alpine base: git/bash/jq/curl/ca-certificates/tini via apk
+    through the configured upstream proxy (builds use host networking
+    so a loopback proxy is reachable).
+  * Managed policy rewritten to the subset this build tolerates
+    (bisected): share, autoupdate, enabled_providers, legacy provider
+    routing, instructions. V2 permissions/policies/plugins/
+    providers.settings/update keys break session creation on this
+    build ("Session not found") and are documented as restore-on-
+    stable items. Default model changed to
+    anthropic/claude-sonnet-4-5-20250929 (present in this build's
+    bundled catalog; the seeded catalog is discarded by its cache
+    versioning).
+  * UPGRADE NOTE: session state volumes from the npm-beta builds are
+    incompatible with this build's database schema (and vice versa).
+    Run `opengoose purge` before first launch on 1.3.0, and refresh
+    your per-user policy copy (rm ~/.local/state/opengoose/opencode.jsonc
+    then `opengoose init`, or copy the shipped policy) — doctor warns
+    when the override differs from shipped.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 05:00:00 +0000
+opengoose (1.2.4-1) unstable; urgency=medium
+
+  * Fix dead Enter key in the TUI on Kitty terminals: the pinned
+    beta's OpenTUI negotiates the Kitty keyboard protocol (TERM
+    containing "kitty") and then ignores CSI 13;1u Enter sequences
+    entirely (verified: zero output). Force TERM=xterm-256color in
+    the agent service (overridable via OPS_TERM) so terminals stay in
+    legacy mode; add a corresponding verify probe.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 04:00:00 +0000
+opengoose (1.2.3-1) unstable; urgency=medium
+
+  * Fix TUI launch failure "Failed to initialize OpenTUI render
+    library: failed to map segment from shared object": Docker mounts
+    tmpfs noexec by default and OpenTUI mmap()s its extracted native
+    library from /tmp with PROT_EXEC. Explicitly enable exec on the
+    agent's /tmp and $HOME tmpfs mounts (the /work bind mount is
+    host-exec already). Add a verify probe for exec on /tmp and make
+    the gateway-models probe accept any proxied upstream answer
+    (401/403/502) instead of only the gateway's local deny.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 03:00:00 +0000
+opengoose (1.2.2-1) unstable; urgency=medium
+
+  * Remove the forced first-run key prompt (1.2.1): bare `opengoose`
+    and `home` now warn once and launch OpenCode immediately, leaving
+    credential setup to the user — either ANTHROPIC_API_KEY in .env
+    (gateway injection) or /connect inside the TUI.
+  * Gateway gains passthrough mode: when no usable gateway key is
+    configured (placeholder), the client's own credential is forwarded
+    untouched instead of being replaced. Injection remains the default
+    whenever a real gateway key is set.
+  * Managed policy no longer sets apiKey (verified: it overrode
+    in-TUI saved credentials on the pinned beta, which would have
+    broken passthrough /connect). Agent instructions updated.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 02:00:00 +0000
+opengoose (1.2.1-1) unstable; urgency=medium
+
+  * First-run UX: bare `opengoose` (and `home`) now creates state on
+    demand and, on a terminal, prompts for the API key (hidden input,
+    Enter opens $EDITOR) and an optional upstream proxy, then launches
+    OpenCode straight away — no manual init/edit cycle. Non-TTY runs
+    keep failing with instructions. Management commands (verify,
+    build, ...) warn instead of blocking on a placeholder key. The
+    mounting banner now prints only after setup succeeds.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 01:00:00 +0000
+opengoose (1.2.0-1) unstable; urgency=medium
+
+  * Rename the project, Debian package and command from
+    opencode-sandbox to opengoose (all subcommands now live on the
+    single `opengoose` command; bare invocation keeps the
+    current-directory goose behaviour, dedicated-workspace run is now
+    `opengoose home`). Paths move to /usr/share/opengoose,
+    /etc/opengoose and ~/.local/state/opengoose; Compose projects and
+    image tags are renamed accordingly. The previous package name's
+    changelog entries below are retained for history.
+
+ -- OpenGoose Contributors <opengoose@example.com>  Tue, 15 Dec 2026 00:00:00 +0000
+
+opencode-sandbox (1.1.0-1) unstable; urgency=medium
+
+  * Replace the nginx LLM gateway with a small stdlib-only Go reverse
+    proxy (gateway/main.go, built locally at image-build time). It
+    strips client credentials, injects the real key, rate-limits, and —
+    unlike nginx OSS — can chain through a host/LAN forward proxy via
+    CONNECT using the new UPSTREAM_PROXY setting (gateway leg only;
+    ANTHROPIC_UPSTREAM overrides the provider endpoint).
+  * Agent proxy env: add lowercase no_proxy alongside NO_PROXY and ::1
+    so local/MCP traffic is never forced through the egress proxy.
+  * MCP: document deliberate enablement via the per-user managed-policy
+    override (created by `opencode-sandbox init`, auto-precedence in
+    the wrapper) with proxy-exempt local-server pattern. Note the
+    verified limitation that the pinned beta does not enforce mcp.use
+    policies; the entrypoint now warns when workspace config defines
+    MCP servers.
+  * Remove NGINX_IMAGE setting (gateway is built from packaged sources).
+
+ -- OpenCode Sandbox Contributors <opencode-sandbox@example.com>  Mon, 14 Dec 2026 11:00:00 +0000
+
+opencode-sandbox (1.0.1-1) unstable; urgency=medium
+
+  * Add `opengoose` command (and `opencode-sandbox goose`): run with the
+    current directory mounted as the workspace, running as the host
+    uid:gid inside the container so project files stay user-owned.
+    Guardrails refuse /, system trees, $HOME and sensitive dirs
+    (~/.ssh, ~/.config, ...). Rebuild image permissions so the state
+    volume tolerates either uid.
+
+ -- OpenCode Sandbox Contributors <opencode-sandbox@example.com>  Mon, 14 Dec 2026 09:00:00 +0000
+
+opencode-sandbox (1.0.0-1) unstable; urgency=medium
+
+  * Initial release: hardened Docker/Podman sandbox for OpenCode,
+    packaged for Debian. The OpenCode version is pinned separately
+    (opencode-version.txt: a V2 beta snapshot, since stable 1.19.6 is
+    the V1 binary and rejects V2 permissions/policies config).
+  * Split internal networks (gateway leg / proxy leg), managed
+    read-only system policy config, dummy-key gateway, CONNECT-only
+    allowlist egress proxy, in-container verification probes.
+
+ -- OpenCode Sandbox Contributors <opencode-sandbox@example.com>  Mon, 14 Dec 2026 07:31:00 +0000

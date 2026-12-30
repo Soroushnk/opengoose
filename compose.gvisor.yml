@@ -1,0 +1,12 @@
+# Optional overlay: run the agent container under gVisor (runsc) for a
+# user-space kernel boundary. Zero added capabilities, unlike the classic
+# CAP_SYS_ADMIN / seccomp=unconfined escape hatches (do not use those).
+#
+#   docker compose -f docker-compose.yml -f compose.gvisor.yml run --rm opencode
+#   # or: opengoose --gvisor run
+#
+# Requires gVisor installed on the host (not packaged by Debian;
+# see https://gvisor.dev/docs/user_guide/install/).
+services:
+  opencode:
+    runtime: runsc

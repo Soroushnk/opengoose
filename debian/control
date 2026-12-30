@@ -1,0 +1,43 @@
+Source: opengoose
+Section: utils
+Priority: optional
+Maintainer: Soroushnk <86857255+Soroushnk@users.noreply.github.com>
+Homepage: https://github.com/Soroushnk/opengoose
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: opengoose
+Architecture: all
+Depends: ${misc:Depends},
+         docker-cli | podman,
+         docker-compose | podman-compose,
+         ca-certificates,
+         python3:any
+Recommends: docker.io | podman
+Description: Hardened container sandbox for running OpenCode
+ OpenCode (the AI coding agent) normally runs with the full authority of
+ the user who launches it: it can read credentials, rewrite its own
+ configuration, install plugins, and reach the network. This package
+ runs it inside a locked-down Docker/Podman sandbox instead:
+ .
+  * by default provider API keys are injected by a separate gateway
+    container; the agent holds dummy keys that the gateway strips and
+    replaces (TUI /connect passthrough is opt-in and keeps credentials in
+    sandbox state);
+  * the agent container has no default route and no external DNS,
+    and may only reach the gateway and an allowlist egress proxy
+    (npm registry, PyPI, models.dev) over separate internal networks;
+  * OpenCode's managed system config (/etc/opencode/opencode.jsonc,
+    mounted read-only) locks routing to the gateway providers and carries
+    the V2 policies/permissions layer; the binary is OpenCode's own
+    official GHCR image, digest-pinned;
+  * read-only rootfs, uid 10001, all capabilities dropped, resource
+    limits, and host-backed state outside the workspace.
+ .
+ Installing this package does not start any service, pull any image, or
+ modify the host's own OpenCode configuration. Run
+ `opengoose doctor` after install to check your setup. Note
+ that membership of the `docker` group is root-equivalent; the
+ rootless `podman` alternative is supported and recommended for
+ single-user workstations.

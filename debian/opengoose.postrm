@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  purge)
+    # Conffiles under /etc/opengoose are removed by dpkg itself.
+    # Per-user state (~/.local/state/opengoose, ~/opengoose-workspace,
+    # and container volumes) is intentionally NOT deleted here: it is user
+    # data, and `opengoose purge` handles the volume interactively.
+    rmdir --ignore-fail-on-non-empty /etc/opengoose 2>/dev/null || true
+    ;;
+  remove|upgrade|disappear|abort-install|abort-upgrade|failed-upgrade)
+    ;;
+  *)
+    echo "postrm called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+#DEBHELPER#
+
+exit 0
