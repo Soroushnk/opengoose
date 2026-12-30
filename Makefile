@@ -11,7 +11,9 @@ help:
 test:
 	sh -n bin/opengoose
 	sh -n images/opencode/entrypoint.sh
+	bash -n install.sh
 	bash -n images/opencode/verify.sh
+	./install.sh --help >/dev/null
 	python3 -m py_compile bin/opengoose-pty.py bin/opengoose-sessions.py
 	python3 -m unittest discover -s tests -v
 	cd gateway && go vet ./... && go test ./...

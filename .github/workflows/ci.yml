@@ -24,7 +24,11 @@ jobs:
       - name: Unit and syntax tests
         run: make test
       - name: Shellcheck errors
-        run: shellcheck -S error bin/opengoose images/opencode/entrypoint.sh images/opencode/verify.sh
+        run: shellcheck -S error bin/opengoose install.sh images/opencode/entrypoint.sh images/opencode/verify.sh
+      - name: Installer local smoke test
+        run: |
+          bash install.sh --src . --local --engine docker
+          "$HOME/.local/bin/opengoose" doctor
       - name: Validate compose file
         env:
           OPS_WORKSPACE: ${{ github.workspace }}/workspace

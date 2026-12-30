@@ -102,13 +102,45 @@ recommended as the engine if the CLI package does not pull it in.
 
 ## Install
 
-### Debian package (recommended)
+### One-shot installer (Debian/Ubuntu)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Soroushnk/opengoose/main/install.sh | bash
+```
+
+The installer detects Docker or Podman, installs missing prerequisite packages,
+builds and installs the Debian package, then runs `opengoose init` and
+`opengoose doctor` for the invoking user. It does not edit your host OpenCode
+config or copy it into the package. Prefer running it as your normal user
+(with `sudo` available for package installation); if you start directly as
+root without `SUDO_USER`, state is initialized for root. Pass options after `--`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Soroushnk/opengoose/main/install.sh | bash -s -- --verify
+```
+
+For a no-sudo install under `~/.local` (bin, data, manpage; state still lives
+under `~/.local/state/opengoose`), use `--local` (or `--prefix DIR` as root):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Soroushnk/opengoose/main/install.sh | bash -s -- --local
+```
+
+Options: `--engine auto|docker|podman`, `--ref REF`, `--repo URL`,
+`--src DIR` (build from a local checkout), `--user USER`, `--local`,
+`--prefix DIR`, `--verify` (also pull the OpenCode image and run sandbox
+probes), and `--help`. The same knobs are available as `OPENGOOSE_ENGINE`,
+`OPENGOOSE_REF`, `OPENGOOSE_REPO_URL`, `OPENGOOSE_SRC`, `OPENGOOSE_USER`,
+`OPENGOOSE_INSTALL_MODE=package|local`, `OPENGOOSE_PREFIX`, and
+`OPENGOOSE_VERIFY=1`. A local install needs `~/.local/bin` on `PATH`.
+
+### Debian package (manual)
 
 Build the package first (see below) or install a built `.deb`:
 
 ```sh
 sudo apt install ./opengoose_1.6.1-1_all.deb
-opengoose init        # creates ~/.local/state/opengoose/.env (0600)
+opengoose init        # creates ~/.local/state/opengoose/ state
 opengoose doctor
 opengoose verify      # builds image, starts gateway+proxy, runs in-container probes
 opengoose home        # TUI in dedicated workspace (~/opengoose-workspace)

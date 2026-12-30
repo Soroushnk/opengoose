@@ -81,17 +81,24 @@ EOF
 
 # ---- locate data tree (compose project template) ----------------------
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+DATA_KIND=source
 if [ -n "${OPS_DATA:-}" ]; then
   DATA_DIR=$OPS_DATA
+  [ -f "$DATA_DIR/VERSION" ] && DATA_KIND=installed
 elif [ -f "$SCRIPT_DIR/../docker-compose.yml" ]; then
-  # Source checkout: bin/ sits next to docker-compose.yml. (For the
-  # installed /usr/bin/opengoose this path does not exist.)
+  # Source checkout: bin/ sits next to docker-compose.yml. (For installed
+  # wrappers under /usr/bin or ~/.local/bin this path does not exist.)
   DATA_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+elif [ -f "$SCRIPT_DIR/../share/opengoose/docker-compose.yml" ]; then
+  # User-local install (install.sh --local): ~/.local/bin + ~/.local/share.
+  DATA_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/../share/opengoose" && pwd)
+  DATA_KIND=installed
 elif [ -f /usr/share/opengoose/docker-compose.yml ]; then
   DATA_DIR=/usr/share/opengoose
+  DATA_KIND=installed
 else
   echo "$PROG: cannot find sandbox data tree (docker-compose.yml)" >&2
-  echo "  looked in: \$OPS_DATA, $SCRIPT_DIR/.., /usr/share/opengoose" >&2
+  echo "  looked in: \$OPS_DATA, $SCRIPT_DIR/.., $SCRIPT_DIR/../share/opengoose, /usr/share/opengoose" >&2
   exit 1
 fi
 PTY_HELPER=$DATA_DIR/bin/opengoose-pty.py
@@ -99,7 +106,7 @@ PTY_HELPER=$DATA_DIR/bin/opengoose-pty.py
 # ---- per-user state ----------------------------------------------------
 if [ -n "${OPS_STATE_DIR:-}" ]; then
   STATE_DIR=$OPS_STATE_DIR
-elif [ "$DATA_DIR" = /usr/share/opengoose ]; then
+elif [ "$DATA_KIND" = installed ]; then
   STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/$PROG
 else
   STATE_DIR=$DATA_DIR/.opengoose
@@ -108,7 +115,7 @@ PROJECT_DIR=$STATE_DIR/project
 ENV_FILE=$STATE_DIR/.env
 if [ -n "${OPS_WORKSPACE:-}" ]; then
   WORKSPACE=$OPS_WORKSPACE
-elif [ "$DATA_DIR" = /usr/share/opengoose ]; then
+elif [ "$DATA_KIND" = installed ]; then
   WORKSPACE=$HOME/opengoose-workspace
 else
   WORKSPACE=$DATA_DIR/workspace
@@ -378,7 +385,9 @@ sync_project() {
   for f in docker-compose.yml compose.gvisor.yml .env.example opencode-version.txt; do
     cp "$DATA_DIR/$f" "$PROJECT_DIR/$f"
   done
-  cp -a "$DATA_DIR/gateway" "$DATA_DIR/proxy" "$DATA_DIR/policy" "$DATA_DIR/images" "$PROJECT_DIR/"
+  # Do not preserve ownership: packaged files are root-owned while this
+  # copy belongs to the invoking user; cp -a would fail with EPERM.
+  cp -R "$DATA_DIR/gateway" "$DATA_DIR/proxy" "$DATA_DIR/policy" "$DATA_DIR/images" "$PROJECT_DIR/"
   # If an upstream proxy is configured (per-user .env, admin defaults or
   # shell), chain the egress proxy through it (some hosts only have working
   # egress via their proxy, e.g. xray). Generated into the effective

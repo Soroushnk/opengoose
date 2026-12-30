@@ -10,10 +10,10 @@ case "$1" in
     chmod 0755 /etc/opengoose
     echo "opengoose installed."
     echo "Next steps (per user):"
-    echo "  opengoose init     # creates ~/.local/state/opengoose/.env (0600)"
-    echo "  \$EDITOR ~/.local/state/opengoose/.env   # set ANTHROPIC_API_KEY and/or OPENROUTER_API_KEY"
-    echo "  opengoose doctor && opengoose verify"
-    echo "  opengoose home     # TUI in ~/opengoose-workspace"
+    echo "  opengoose init     # creates ~/.local/state/opengoose/ state"
+    echo "  opengoose doctor   # checks engine/config/auth; host OpenCode config is imported on first launch"
+    echo "  opengoose home     # TUI in ~/opengoose-workspace (configure model/provider in the TUI)"
+    echo "  opengoose verify   # optional: build image and run sandbox probes"
     echo "Requires a container engine: docker.io + docker-compose, or rootless podman + podman-compose."
     ;;
   abort-upgrade|abort-remove|abort-deconfigure)
