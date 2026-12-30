@@ -300,12 +300,16 @@ if [ -n "$REPO_SRC" ]; then
       --exclude='./.git' \
       --exclude='./.opengoose' \
       --exclude='./workspace' \
+      --exclude='./.opencode' \
+      --exclude='./.env' \
+      --exclude='./.env.effective' \
+      --exclude='__pycache__' \
       --exclude='./debian/.debhelper' \
       --exclude='./debian/opengoose' \
       --exclude='./debian/files' \
       --exclude='./debian/debhelper-build-stamp' \
       -cf - .
-  ) | tar -C "$BUILD_ROOT/src" -xf -
+  ) | tar -C "$BUILD_ROOT/src" --no-same-owner -xf -
 else
   log "Fetching $REPO_URL ($REPO_REF)"
   GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$BUILD_ROOT/src" >/dev/null 2>&1 \

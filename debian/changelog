@@ -1,3 +1,14 @@
+opengoose (1.6.2-1) unstable; urgency=medium
+
+  * Add curl-callable install.sh with Debian-package and --local install modes.
+  * Read host/sandbox OpenCode 2.x credentials from the SQLite credential
+    table (with legacy auth.json fallback), ignoring OAuth entries; rotate
+    keys picked up on the next launch.
+  * Fix Squid config permissions when chaining an upstream proxy and avoid
+    cp -a ownership failures when syncing state.
+
+ -- Soroushnk <86857255+Soroushnk@users.noreply.github.com>  Wed, 30 Dec 2026 13:00:00 +0000
+
 opengoose (1.6.1-1) unstable; urgency=medium
 
   * Public-release hygiene and correctness fixes:

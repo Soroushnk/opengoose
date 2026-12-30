@@ -3,6 +3,20 @@
 The full package history (including pre-1.6 releases) lives in
 [`debian/changelog`](debian/changelog). Recent highlights:
 
+## 1.6.2
+
+- Add `install.sh`: a curl-callable Debian/Ubuntu installer with Docker/Podman
+  detection, prerequisite setup, Debian-package or `--local` user install, and
+  `init`/`doctor` configuration.
+- Read OpenCode 2.x host and sandbox credentials from the SQLite `credential`
+  table, preferring active plain API-key entries and ignoring OAuth entries,
+  with legacy `auth.json` fallback. Rotated host keys are picked up on the next
+  opengoose launch.
+- Fix Squid configuration permissions when chaining an upstream proxy
+  (`0644` bind-mounted config for the non-root Squid process; host state
+  directory stays `0700`) and avoid `cp -a` ownership errors when syncing state.
+- Add installer and host credential import test coverage.
+
 ## 1.6.1
 
 - Refresh unmodified per-user managed-policy copies on upgrade; back up and

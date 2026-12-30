@@ -139,7 +139,7 @@ probes), and `--help`. The same knobs are available as `OPENGOOSE_ENGINE`,
 Build the package first (see below) or install a built `.deb`:
 
 ```sh
-sudo apt install ./opengoose_1.6.1-1_all.deb
+sudo apt install ./opengoose_1.6.2-1_all.deb
 opengoose init        # creates ~/.local/state/opengoose/ state
 opengoose doctor
 opengoose verify      # builds image, starts gateway+proxy, runs in-container probes
@@ -150,7 +150,7 @@ Bare `opengoose` (or `opengoose home`) creates missing state on first run and
 launches OpenCode without blocking on model/key setup. On first launch the
 wrapper copies your existing `~/.config/opencode` config into the sandbox
 (regular config files only; disabled with `OPS_IMPORT_HOST_CONFIG=0`) and uses
-API keys from your host OpenCode `auth.json` for gateway injection unless
+API keys from your host OpenCode credential store for gateway injection unless
 `.env` or an in-sandbox `/connect` credential overrides them. You can also
 configure the model/provider inside OpenCode's own TUI. Setting real
 `ANTHROPIC_API_KEY`/`OPENROUTER_API_KEY` values in `.env` remains optional and
@@ -273,13 +273,17 @@ order:
   container or its state.
 - **Host OpenCode auth import:** if `.env` leaves a provider at its placeholder
   and the sandbox has no `/connect` credential for it, the wrapper reads the
-  matching API key from your host `~/.local/share/opencode/auth.json` and
-  passes it only to the gateway for injection (via the 0600 effective env
-  file). The host file is never modified.
+  matching API key from your host OpenCode credential store —
+  `~/.local/share/opencode/opencode.db` (the SQLite `credential` table used by
+  OpenCode 2.x), falling back to legacy
+  `~/.local/share/opencode/auth.json` — and passes it only to the gateway for
+  injection (via the 0600 effective env file). The host store is opened
+  read-only and never modified.
 - **In-TUI `/connect` (passthrough):** connect inside the sandbox TUI. The
-  credential is saved in the host-backed sandbox state (`state/opencode/auth.json`)
-  and forwarded by the gateway. This puts the real key inside the agent's
-  state tree, where shell can read it; injection is safer.
+  credential is saved in the host-backed sandbox OpenCode credential store
+  (`state/opencode/opencode.db` or legacy `state/opencode/auth.json`) and
+  forwarded by the gateway. This puts the real key inside the agent's state
+  tree, where shell can read it; injection is safer.
 
 `opengoose doctor` reports per-provider auth source (`env`, `sandbox`, `host`,
 or `none`) without printing values. The gateway startup log says
@@ -363,7 +367,7 @@ removal, `opengoose down`, and project-prefix changes:
 
 | Container path | Host path (default) | Contents |
 |---|---|---|
-| `/home/agent/state` (`XDG_STATE_HOME`/`XDG_DATA_HOME`) | `~/.local/state/opengoose/home/<mode>/state` | Session DB (`opencode/opencode.db`), saved `/connect` credentials (`auth.json`), logs, storage |
+| `/home/agent/state` (`XDG_STATE_HOME`/`XDG_DATA_HOME`) | `~/.local/state/opengoose/home/<mode>/state` | Session DB and `/connect` credential store (`opencode/opencode.db`, legacy `auth.json`), logs, storage |
 | `/home/agent/.config/opencode` | `…/home/<mode>/config` | Your global OpenCode config: models, providers, TUI settings, agents, commands (seeded once from host config) |
 | `/home/agent/.cache/opencode` | `…/home/<mode>/cache` | Model catalog cache, downloaded tool/plugin caches |
 
@@ -372,7 +376,7 @@ files never cross uid ownership. In a checkout the base is
 `.opengoose/home/<mode>/`; override with `OPS_HOST_HOME=/some/dir`. The state
 tree root and mode parent use `0700`; leaf dirs are writable by the container
 (see "Honest limits"). Files created in normal mode are owned by uid 10001.
-Treat `state/opencode/auth.json` as a credential file if you use `/connect`.
+Treat `state/opencode/opencode.db` and legacy `state/opencode/auth.json` as credential files if you use `/connect`.
 First launch after upgrading from pre-host-bind versions copies existing
 legacy Docker-volume state into the host dir (one-time, announced).
 `opengoose purge` stops stacks and deletes legacy volumes only; delete

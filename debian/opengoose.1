@@ -1,4 +1,4 @@
-.TH OPENGOOSE 1 "December 2026" "opengoose 1.6.1" "User Commands"
+.TH OPENGOOSE 1 "December 2026" "opengoose 1.6.2" "User Commands"
 .SH NAME
 opengoose \- run OpenCode in a hardened container sandbox
 .SH SYNOPSIS
@@ -108,8 +108,8 @@ Container user (default 10001:10001; goose mode defaults to your host id).
 .I OPS_IMPORT_HOST_CONFIG=0
 Disable the one-time import of the user's existing OpenCode config
 (~/.config/opencode) into the sandbox config directory. Host OpenCode
-auth.json API keys are still offered to the gateway when no .env or TUI
-credential overrides them.
+API keys (SQLite credential store or legacy auth.json) are still offered
+to the gateway when no .env or TUI credential overrides them.
 .TP
 .I OPENCODE_CHANNEL=latest|pinned
 Resolve the newest OpenCode GitHub release on every launch (default) and

@@ -14,7 +14,7 @@
 set -eu
 
 PROG=opengoose
-OPS_VERSION=1.6.1
+OPS_VERSION=1.6.2
 WITH_GVISOR=0
 PROJ_SUFFIX=""
 REQUIRE_KEY=0
@@ -181,8 +181,8 @@ host_opencode_config_dir() {
   printf '%s/opencode' "${XDG_CONFIG_HOME:-$HOME/.config}"
 }
 
-host_opencode_auth_file() {
-  printf '%s/opencode/auth.json' "${XDG_DATA_HOME:-$HOME/.local/share}"
+host_opencode_data_dir() {
+  printf '%s/opencode' "${XDG_DATA_HOME:-$HOME/.local/share}"
 }
 
 # Print the API key for a provider from an OpenCode auth.json file, if the
@@ -200,7 +200,7 @@ except Exception:
 entry = data.get(sys.argv[2]) if isinstance(data, dict) else None
 if not isinstance(entry, dict):
     sys.exit(1)
-if entry.get("type") not in (None, "", "api"):
+if entry.get("type") not in (None, "", "api", "key"):
     sys.exit(1)
 key = entry.get("key") or entry.get("apiKey")
 if not isinstance(key, str) or not key.strip():
@@ -209,8 +209,62 @@ print(key.strip())
 ' "$_aj_file" "$_aj_prov" 2>/dev/null
 }
 
-auth_json_has_provider_key() {
-  [ -n "$(auth_json_provider_key "$1" "$2" 2>/dev/null || true)" ]
+# OpenCode 2.x stores credentials in its SQLite DB (credential table)
+# instead of auth.json. Read it strictly read-only and only return plain
+# API-key entries; OAuth entries are ignored.
+opencode_db_provider_key() {
+  _db_file=$1; _db_prov=$2
+  [ -f "$_db_file" ] || return 1
+  python3 -c '
+import json, sqlite3, sys, urllib.parse
+path, prov = sys.argv[1], sys.argv[2]
+uri = "file:" + urllib.parse.quote(path) + "?mode=ro"
+try:
+    con = sqlite3.connect(uri, uri=True, timeout=1.0)
+    rows = con.execute(
+        "SELECT value FROM credential"
+        " WHERE lower(integration_id) = lower(?)"
+        " AND (active IS NULL OR active != 0)"
+        " ORDER BY time_updated DESC",
+        (prov,),
+    ).fetchall()
+    con.close()
+except Exception:
+    sys.exit(1)
+for (raw,) in rows:
+    try:
+        entry = json.loads(raw)
+    except Exception:
+        continue
+    if not isinstance(entry, dict):
+        continue
+    if entry.get("type") not in (None, "", "api", "key"):
+        continue
+    key = entry.get("key") or entry.get("apiKey")
+    if isinstance(key, str) and key.strip():
+        print(key.strip())
+        sys.exit(0)
+sys.exit(1)
+' "$_db_file" "$_db_prov" 2>/dev/null
+}
+
+# Prefer the newer SQLite store when present, and fall back to the legacy
+# auth.json file. $1 is the OpenCode data dir containing either/both.
+auth_store_provider_key() {
+  _asp_dir=$1; _asp_prov=$2
+  _asp_key=""
+  if [ -f "$_asp_dir/opencode.db" ]; then
+    _asp_key=$(opencode_db_provider_key "$_asp_dir/opencode.db" "$_asp_prov" 2>/dev/null || true)
+  fi
+  if [ -z "$_asp_key" ] && [ -f "$_asp_dir/auth.json" ]; then
+    _asp_key=$(auth_json_provider_key "$_asp_dir/auth.json" "$_asp_prov" 2>/dev/null || true)
+  fi
+  [ -n "$_asp_key" ] || return 1
+  printf '%s' "$_asp_key"
+}
+
+auth_store_has_provider_key() {
+  [ -n "$(auth_store_provider_key "$1" "$2" 2>/dev/null || true)" ]
 }
 
 # Seed the sandbox global config once from the user's existing OpenCode
@@ -361,9 +415,10 @@ effective_env() {
     [ -n "$v" ] && printf 'OPENCODE_VERSION=%s\n' "$v" >> "$EFF_ENV"
   fi
   # If the user has no key in .env (and has not connected that provider
-  # inside the sandbox TUI), borrow the host OpenCode auth.json API key
-  # for the gateway only. The key goes into the 0600 effective env file
-  # consumed by the gateway; the agent container keeps its dummy sentinel.
+  # inside the sandbox TUI), borrow the host OpenCode API key (SQLite DB
+  # or legacy auth.json) for the gateway only. The key goes into the 0600
+  # effective env file consumed by the gateway; the agent container keeps
+  # its dummy sentinel.
   import_host_auth_to_effective_env
   chmod 600 "$EFF_ENV"
 }
@@ -651,10 +706,10 @@ provider_auth_source() {
   if [ "$(key_status "$ENV_FILE" "$_pas_var" "$_pas_ph")" = set ]; then
     printf env; return 0
   fi
-  if auth_json_has_provider_key "$(host_home_dir "$PROJ_SUFFIX")/state/opencode/auth.json" "$_pas_prov"; then
+  if auth_store_has_provider_key "$(host_home_dir "$PROJ_SUFFIX")/state/opencode" "$_pas_prov"; then
     printf sandbox; return 0
   fi
-  if auth_json_has_provider_key "$(host_opencode_auth_file)" "$_pas_prov"; then
+  if auth_store_has_provider_key "$(host_opencode_data_dir)" "$_pas_prov"; then
     printf host; return 0
   fi
   printf none
@@ -668,9 +723,11 @@ keys_ready() {
 # Append host OpenCode API keys to .env.effective for gateway injection when
 # the per-user .env does not set them and the sandbox TUI auth has not.
 import_host_auth_to_effective_env() {
-  _iha_host=$(host_opencode_auth_file)
-  [ -f "$_iha_host" ] || return 0
-  _iha_sb="$(host_home_dir "$PROJ_SUFFIX")/state/opencode/auth.json"
+  _iha_host_dir=$(host_opencode_data_dir)
+  if [ ! -f "$_iha_host_dir/auth.json" ] && [ ! -f "$_iha_host_dir/opencode.db" ]; then
+    return 0
+  fi
+  _iha_sb_dir="$(host_home_dir "$PROJ_SUFFIX")/state/opencode"
   for _iha_spec in \
     'anthropic ANTHROPIC_API_KEY sk-ant-REPLACE_ME' \
     'openrouter OPENROUTER_API_KEY sk-or-REPLACE_ME'; do
@@ -678,15 +735,15 @@ import_host_auth_to_effective_env() {
     set -- $_iha_spec
     _iha_prov=$1; _iha_var=$2; _iha_ph=$3
     if [ "$(key_status "$EFF_ENV" "$_iha_var" "$_iha_ph")" = set ]; then continue; fi
-    if auth_json_has_provider_key "$_iha_sb" "$_iha_prov"; then continue; fi
-    _iha_val=$(auth_json_provider_key "$_iha_host" "$_iha_prov" 2>/dev/null || true)
+    if auth_store_has_provider_key "$_iha_sb_dir" "$_iha_prov"; then continue; fi
+    _iha_val=$(auth_store_provider_key "$_iha_host_dir" "$_iha_prov" 2>/dev/null || true)
     [ -n "$_iha_val" ] || continue
     sed -i "/^$_iha_var=/d" "$EFF_ENV" 2>/dev/null || true
     printf '%s=%s\n' "$_iha_var" "$_iha_val" >> "$EFF_ENV"
     IMPORTED_HOST_AUTH="${IMPORTED_HOST_AUTH:+$IMPORTED_HOST_AUTH }$_iha_prov"
     unset _iha_val
   done
-  unset _iha_host _iha_sb _iha_spec _iha_prov _iha_var _iha_ph
+  unset _iha_host_dir _iha_sb_dir _iha_spec _iha_prov _iha_var _iha_ph
 }
 
 prepare() {
