@@ -414,8 +414,11 @@ sync_project() {
         fi
         echo "never_direct allow all"
       } >> "$PROJECT_DIR/proxy/squid.conf"
-      # The rendered copy may contain proxy credentials: keep it private.
-      chmod 600 "$PROJECT_DIR/proxy/squid.conf" 2>/dev/null || true
+      # The rendered copy may contain proxy credentials. The host state
+      # directory is private (0700), but squid inside the container runs as
+      # a non-root uid and must be able to read the bind-mounted config, so
+      # the file itself needs to be world-readable inside the container.
+      chmod 644 "$PROJECT_DIR/proxy/squid.conf" 2>/dev/null || true
       ;;
   esac
   unset _up _hp _auth _phost _pport
